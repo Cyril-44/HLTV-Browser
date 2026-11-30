@@ -1470,6 +1470,39 @@ test('synthetic: a bracket with a DOM that contradicts its JSON never guesses a 
   );
 });
 
+test('regression StarSeries Fall 2026: repeated opponents retain all four match ids by round and slot', () => {
+  const json = {
+    type: 'doubleElimination4',
+    name: 'Playoffs',
+    upperTierName: 'Upper Bracket',
+    lowerTierName: 'Lower Bracket',
+    upperRound1: {
+      roundName: { name: 'Opening round' },
+      slot1: jsonSlot({ a: 'Team A', b: 'Team B', id: 2398102 }),
+      slot2: jsonSlot({ a: 'Team C', b: 'Team D', id: 2398105 }),
+    },
+    lowerFinal: {
+      roundName: { name: 'Lower final' },
+      slot1: jsonSlot({ a: 'Team A', b: 'Team B', id: 2398107 }),
+      slot2: jsonSlot({ a: 'Team C', b: 'Team D', id: 2398108 }),
+    },
+  };
+  const body =
+    tier(
+      'Upper Bracket',
+      renderedRound('Opening round', ['Team A', 'Team B'], ['Team C', 'Team D']),
+    ) +
+    tier(
+      'Lower Bracket',
+      renderedRound('Lower final', ['Team A', 'Team B'], ['Team C', 'Team D']),
+    );
+  const [stage] = parseEventPage(bracketPlaceholder({ json, name: 'Playoffs', body }), '/events/8057/starladder-starseries-fall-2026').stages;
+  assert.deepEqual(
+    attrs(stage.html, '.match', 'data-url').map((url) => matchIdIn(url ?? undefined)),
+    [2398102, 2398105, 2398107, 2398108],
+  );
+});
+
 test('synthetic: an unparsable bracket JSON still yields the rendered stage, unlinked', () => {
   const d = parseEventPage(sectionHeader('Brackets') + bracketPlaceholder({ raw: '{not json', name: 'Playoffs', body: tier('', renderedRound('Opening round', ['Aurora', 'G2'])) }), '/events/1/x');
   const [s] = d.stages;

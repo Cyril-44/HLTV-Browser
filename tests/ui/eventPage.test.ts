@@ -135,3 +135,62 @@ test(
     await page.context().close();
   },
 );
+
+test(
+  'event detail: Stage 2 Swiss logos fit their slots and failed logo batches can be retried',
+  { skip: NO_CHROME, timeout: 60000 },
+  async () => {
+    const detail = eventDetail('event-9304-stage2', '/events/9304/pgl-major-singapore-2026-stage-2');
+    const page = await openEvent(detail, 768);
+    const slots = page.locator('.media-slot[data-kind="image"]');
+    const count = await slots.count();
+    assert.ok(count > 0);
+
+    await page.locator('#logoToggle').click();
+    await page.waitForFunction(() => (window as unknown as { __posted: { type: string }[] }).__posted.some((message) => message.type === 'loadMedia'));
+    const firstBatch = await page.evaluate(() => (window as unknown as { __posted: { type: string; requestId: number; urls: string[] }[] }).__posted.find((message) => message.type === 'loadMedia')!);
+    const svg = `data:image/svg+xml;base64,${Buffer.from('<svg xmlns="http://www.w3.org/2000/svg" width="32" height="32"><circle cx="16" cy="16" r="15" fill="green"/></svg>').toString('base64')}`;
+
+    await page.evaluate(
+      ({ requestId, urls, image }) => {
+        urls.forEach((url, index) => window.postMessage(index === 0
+          ? { type: 'mediaFailed', requestId, url, reason: 'network' }
+          : { type: 'mediaReady', requestId, url, uri: image }, '*'));
+        window.postMessage({ type: 'mediaDone', requestId, ok: urls.length - 1, fail: 1 }, '*');
+      },
+      { requestId: firstBatch.requestId, urls: firstBatch.urls, image: svg },
+    );
+    const retryHint = t('event.logoRetry');
+    await page.waitForFunction((title) => document.getElementById('logoToggle')?.title === title, retryHint);
+    assert.equal(await page.locator('.media-slot img').count(), count - (await page.locator(`.media-slot[data-src="${firstBatch.urls[0]}"]`).count()));
+
+    await page.locator('#logoToggle').click();
+    await page.locator('#logoToggle').click();
+    await page.waitForFunction(() => (window as unknown as { __posted: { type: string; requestId: number }[] }).__posted.some((message) => message.type === 'loadMedia' && message.requestId === 2));
+    const retry = await page.evaluate(() => (window as unknown as { __posted: { type: string; requestId: number; urls: string[]; bypassFailureCache?: boolean }[] }).__posted.find((message) => message.type === 'loadMedia' && message.requestId === 2)!);
+    assert.equal(retry.bypassFailureCache, true, 'retry skips the short failure cache');
+
+    await page.evaluate(
+      ({ requestId, urls, image }) => {
+        urls.forEach((url) => window.postMessage({ type: 'mediaReady', requestId, url, uri: image }, '*'));
+        window.postMessage({ type: 'mediaDone', requestId, ok: urls.length, fail: 0 }, '*');
+      },
+      { requestId: retry.requestId, urls: retry.urls, image: svg },
+    );
+    await page.waitForFunction((expected) => document.querySelectorAll('.media-slot img').length === expected, count);
+    const logoBounds = await page.locator('.swiss-visual-team').evaluateAll((teams) =>
+      teams.flatMap((team) => {
+        const slot = team.querySelector<HTMLElement>('.media-slot');
+        const image = slot?.querySelector('img');
+        if (!slot || getComputedStyle(slot).display === 'none' || !image) return [];
+        const box = slot.getBoundingClientRect();
+        const img = image.getBoundingClientRect();
+        return [{ slotWidth: box.width, slotHeight: box.height, imageWidth: img.width, imageHeight: img.height }];
+      }),
+    );
+    assert.ok(logoBounds.length > 0);
+    assert.ok(logoBounds.every(({ slotWidth, slotHeight, imageWidth, imageHeight }) => imageWidth <= slotWidth + 0.5 && imageHeight <= slotHeight + 0.5), 'Swiss logos fit inside the round team icon');
+    assert.equal(await page.locator('#logoToggle').getAttribute('title'), '');
+    await page.context().close();
+  },
+);

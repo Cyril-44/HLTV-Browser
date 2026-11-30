@@ -140,6 +140,8 @@ body:not(.logos-on) .hltv-native img{display:none}
    fill the container box, img fills the span with object-fit */
 .hltv-native .slot-team-image-container .media-slot{height:100%;width:100%}
 .hltv-native .slot-team-image-container .media-slot img{height:100%;width:100%;object-fit:contain;display:block}
+.hltv-native .swiss-visual-team .media-slot{display:flex;align-items:center;justify-content:center;width:100%;height:100%;max-width:100%;max-height:100%}
+.hltv-native .swiss-visual-team .media-slot img{display:block;width:auto;height:auto;max-width:100%;max-height:100%;object-fit:contain}
 .teamgrid .media-slot.logo-slot img{height:20px;width:auto;vertical-align:middle}
 .teamgrid .media-slot.logo-slot{display:inline-block;vertical-align:middle}</style>`,
         );
@@ -210,6 +212,7 @@ body:not(.logos-on) .hltv-native img{display:none}
 
     const script = `
 const STR = ${JSON.stringify(webviewStrings())};
+let logoLoadAttempted = false;
 window.hltvMedia.onResult = function (result) {
   if (!result.ok || !document.body.classList.contains('logos-on')) return;
   document.querySelectorAll('.media-slot[data-kind="image"]').forEach(slot => {
@@ -270,6 +273,7 @@ document.getElementById('logoToggle')?.addEventListener('click', (e) => {
   const turnOn = btn.dataset.on !== '1';
   btn.dataset.on = turnOn ? '1' : '0';
   btn.textContent = turnOn ? STR.hideLogos : STR.loadLogos;
+  btn.title = '';
   btn.classList.toggle('active', turnOn);
   document.body.classList.toggle('logos-on', turnOn);
   if (!turnOn) {
@@ -285,11 +289,14 @@ document.getElementById('logoToggle')?.addEventListener('click', (e) => {
     slot.classList.add('filled');
     urls.push(slot.dataset.src);
   });
-  window.hltvMedia.load(urls).then(result => {
+  const bypassFailureCache = logoLoadAttempted;
+  logoLoadAttempted = true;
+  window.hltvMedia.load(urls, { bypassFailureCache }).then(result => {
     if (!result.cancelled && result.fail) {
       const button = document.getElementById('logoToggle');
       if (button && button.dataset.on === '1') {
         button.textContent = STR.hideLogos + ' · ' + STR.logosFailed.replace('{n}', String(result.fail));
+        button.title = STR.logoRetry;
       }
     }
   });

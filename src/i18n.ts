@@ -80,6 +80,7 @@ const en: Record<string, string> = {
   'event.matchesPlayed': 'Matches',
   'event.rounds': 'Rounds W-L',
   'event.record': 'Record',
+  'event.logoRetry': 'Some logos failed to load. Turn logos off and on to retry.',
   'event.teamsCount': '{n} teams',
   // news detail page
   'news.loadingPage': 'Loading article…',
@@ -273,6 +274,7 @@ const zh: Record<string, string> = {
   'event.matchesPlayed': '场次',
   'event.rounds': '回合胜负',
   'event.record': '战绩',
+  'event.logoRetry': '部分图标加载失败。关闭后重新开启图标即可重试。',
   'event.teamsCount': '{n} 队',
   // news detail page
   'news.loadingPage': '正在加载新闻页面…',
@@ -430,6 +432,7 @@ export function webviewStrings(): Record<string, string> {
     loadLogos: t('event.loadLogos'),
     hideLogos: t('event.hideLogos'),
     logosFailed: t('news.mediaFailedCount'),
+    logoRetry: t('event.logoRetry'),
   };
 }
 
