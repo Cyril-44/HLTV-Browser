@@ -8,6 +8,7 @@ import * as assert from 'node:assert/strict';
 import { existsSync, readFileSync } from 'node:fs';
 import * as path from 'node:path';
 import { test } from 'node:test';
+import * as vscode from 'vscode';
 import { engine } from '../../src/hltv/engine';
 import { parseMatchPage } from '../../src/hltv/parse/matchPage';
 import { scorebot } from '../../src/hltv/scorebot';
@@ -88,7 +89,9 @@ test('card: one score before and after the detail loads, on the real frame of ma
   // the rendered card rows follow that state, not the static "Maps" table
   (engine as unknown as { getHtml: () => Promise<string> }).getHtml = async () => readFileSync(fix('html', 'match-live2-2400898.html'), 'utf8');
   const node = new MatchNode(match);
-  const label = (rows: { label: string }[], prefix: string): string | undefined => rows.find((r) => r.label.startsWith(prefix))?.label;
+  /** A tree item's label may be a TreeItemLabel; the card rows carry plain strings. */
+  const text = (item: vscode.TreeItem): string => String(item.label);
+  const label = (rows: vscode.TreeItem[], prefix: string): string | undefined => rows.find((r) => text(r).startsWith(prefix))?.label as string | undefined;
   const early = node.children();
   const earlyScore = label(early, '比分: ');
   assert.match(earlyScore ?? '', /5 - 2  \(maps 1-0, Cache\)/, 'score row before the detail: live numbers');
@@ -99,9 +102,9 @@ test('card: one score before and after the detail loads, on the real frame of ma
   assert.equal(node.lazy.state, 'ready');
   const late = node.children();
   assert.equal(label(late, '比分: '), earlyScore, 'score row after the detail: unchanged');
-  assert.ok(late.some((r) => r.label.startsWith('地图 Mirage')), 'the third map is listed once the detail is in');
-  assert.ok(late.some((r) => r.label.startsWith('地图 Cache') && r.label.includes('(进行中)')), 'the live map is marked as ongoing');
-  assert.ok(!late.some((r) => r.label.includes('Cache - -')), 'the stale static "- -" never shows for a live map');
+  assert.ok(late.some((r) => text(r).startsWith('地图 Mirage')), 'the third map is listed once the detail is in');
+  assert.ok(late.some((r) => text(r).startsWith('地图 Cache') && text(r).includes('(进行中)')), 'the live map is marked as ongoing');
+  assert.ok(!late.some((r) => text(r).includes('Cache - -')), 'the stale static "- -" never shows for a live map');
 
   scorebot.unsubscribe(match.id, listener);
 });

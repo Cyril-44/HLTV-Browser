@@ -11,7 +11,8 @@
  * team names.
  */
 import * as assert from 'node:assert/strict';
-import { existsSync, readFileSync } from 'node:fs';
+import { existsSync, mkdtempSync, readdirSync, readFileSync, rmSync } from 'node:fs';
+import * as os from 'node:os';
 import * as path from 'node:path';
 import { test } from 'node:test';
 import * as cheerio from 'cheerio';
@@ -536,25 +537,71 @@ test('api.getSiteCss: a failed stylesheet fetch is not remembered; Refresh drops
   assert.equal(await api.getSiteCss(urls), 'body{color:red}\nbody{color:red}', 'Refresh makes the next load fetch again');
 });
 
-test('api.getSiteCss: the sheets load one after another in cascade order; one that fails is left out', async () => {
+test('api.getSiteCss: the sheets load one after another in cascade order, all of them; a missing one fails the whole set and only it is refetched', async () => {
   const asked: string[] = [];
   let inFlight = 0;
   let busiest = 0;
+  // SYNTHETIC: the main layout sheet is unreachable while the icon sheet is not
+  let layoutSheetDown = true;
   engine.getText = async (url) => {
     asked.push(url);
     busiest = Math.max(busiest, ++inFlight);
     await new Promise<void>((resolve) => setImmediate(resolve));
     inFlight--;
-    if (url.endsWith('/first.css')) {
-      throw new Error('synthetic outage');
-    }
-    return `/* ${url} */`;
+    return layoutSheetDown && url.endsWith('/layout.css') ? '' : `/* ${url} */`;
   };
   api.clearAllCaches();
-  const css = await api.getSiteCss(['/first.css', '/second.css', '/third.css', '/fourth.css'].map((p) => BASE + p));
-  assert.deepEqual(asked, [`${BASE}/first.css`, `${BASE}/second.css`, `${BASE}/third.css`], 'in order, the first three');
+  const urls = ['/icons.css', '/layout.css', '/third.css', '/fourth.css'].map((p) => BASE + p);
+
+  // the incomplete set is reported as such and is not what the cache remembers
+  const partial = await api.getSiteStylesheets(urls);
+  assert.equal(partial.complete, false);
+  assert.deepEqual(partial.missing, [`${BASE}/layout.css`]);
+  assert.equal(partial.css, `/* ${BASE}/icons.css */\n/* ${BASE}/third.css */\n/* ${BASE}/fourth.css */`);
+  assert.deepEqual(asked, urls, 'in cascade order, all of them — no fixed cut-off');
   assert.equal(busiest, 1, 'one navigation at a time');
-  assert.equal(css, `/* ${BASE}/second.css */\n/* ${BASE}/third.css */`);
+  // the strict view refuses the incomplete set, and asks for the missing sheet again (nothing was cached)
+  await assert.rejects(api.getSiteCss(urls), /stylesheet not loaded: .*layout\.css/);
+  assert.deepEqual(asked.slice(4), [`${BASE}/layout.css`]);
+
+  // a Retry loads the missing sheet only; the set is complete and cached
+  layoutSheetDown = false;
+  assert.equal(await api.getSiteCss(urls), urls.map((u) => `/* ${u} */`).join('\n'));
+  assert.deepEqual(asked.slice(5), [`${BASE}/layout.css`], 'only the missing sheet is refetched');
+  assert.equal(await api.getSiteCss(urls), urls.map((u) => `/* ${u} */`).join('\n'), 'loaded once per session');
+  assert.equal(asked.length, 6);
+});
+
+test('api.getSiteCss: an empty stylesheet list is never "complete"', async () => {
+  api.clearAllCaches();
+  const none = await api.getSiteStylesheets([]);
+  assert.deepEqual(none, { css: '', complete: false, missing: [] });
+  await assert.rejects(api.getSiteCss([]), /no stylesheet could be loaded/);
+});
+
+test('api.getSiteCss: with a cache directory a sheet is read from the site once — later sessions take it from disk', async () => {
+  const dir = mkdtempSync(path.join(os.tmpdir(), 'hltv-css-'));
+  api.setCacheDir(path.join(dir, 'css'));
+  let asked = 0;
+  engine.getText = async (url) => {
+    asked++;
+    return `/* ${url} */`;
+  };
+  const urls = [`${BASE}/icons-4.7.0.css`, `${BASE}/layout-2b4580.css`];
+  try {
+    api.clearAllCaches();
+    assert.equal(await api.getSiteCss(urls), urls.map((u) => `/* ${u} */`).join('\n'));
+    assert.equal(asked, 2, 'first session: both sheets from the site');
+
+    api.clearAllCaches(); // what a new session starts from
+    assert.equal(await api.getSiteCss(urls), urls.map((u) => `/* ${u} */`).join('\n'));
+    assert.equal(asked, 2, 'next session: both from disk, nothing requested');
+    assert.equal(readdirSync(path.join(dir, 'css')).length, 2, 'one file per sheet');
+  } finally {
+    api.clearAllCaches();
+    api.setCacheDir(null as unknown as string);
+    rmSync(dir, { recursive: true, force: true });
+  }
 });
 
 test('api.getEventResults: /results?event=<id>[&offset=<n>], one cache entry per (event, offset)', { skip: missing('results-event-9304.html', 'results-offset-100.html') }, async () => {

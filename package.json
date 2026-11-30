@@ -2,7 +2,7 @@
   "name": "hltv-browser-vscode-extension",
   "displayName": "HLTV Browser",
   "description": "Browse HLTV matches, results, events and news inside VS Code",
-  "version": "1.3.19",
+  "version": "1.4.0",
   "publisher": "local",
   "engines": {
     "vscode": "^1.90.0"
@@ -162,6 +162,11 @@
           "type": "string",
           "default": "",
           "description": "%config.userAgent%"
+        },
+        "hltv.headless": {
+          "type": "boolean",
+          "default": true,
+          "markdownDescription": "%config.headless%"
         }
       }
     }
@@ -171,9 +176,10 @@
     "compile": "npm run typecheck && node esbuild.js",
     "watch": "node esbuild.js --watch",
     "package": "npm run typecheck && node esbuild.js --production",
-    "typecheck": "tsc --noEmit",
+    "typecheck": "tsc --noEmit && tsc --noEmit -p tsconfig.test.json",
     "test": "node tests/run.cjs",
-    "capture": "node scripts/capture.cjs"
+    "capture": "node scripts/capture.cjs",
+    "acceptance": "node scripts/acceptance/run.cjs"
   },
   "devDependencies": {
     "@types/node": "^22.0.0",

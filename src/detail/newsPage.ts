@@ -2,7 +2,7 @@ import * as vscode from 'vscode';
 import * as api from '../hltv/api';
 import * as media from '../hltv/media';
 import { NewsComment, NewsDetail } from '../hltv/types';
-import { PanelRegistry, shellHtml, escapeHtml, panelKey, loadingHtml, errorHtml } from './webviewCommon';
+import { PanelRegistry, shellHtml, escapeHtml, panelKey, loadingHtml, errorHtml, themeClassFor } from './webviewCommon';
 import { createMediaBatchHost, mediaBatchScript, MediaBatchHost } from './mediaBatch';
 import { openMatchDetail } from './matchPage';
 import { openEventDetail } from './eventPage';
@@ -305,16 +305,7 @@ function post(msg) {
 }
 window.addEventListener('message', function (ev) {
   var m = ev.data || {};
-  if (m.type === 'themeChanged' && (m.themeClass === 'day-theme' || m.themeClass === 'night-theme')) {
-    // the HLTV theme class lives on <html> (theme vars, day-only / night-only
-    // pictures) and on the article root
-    var other = m.themeClass === 'day-theme' ? 'night-theme' : 'day-theme';
-    [document.documentElement, document.querySelector('.hltv-native')].forEach(function (el) {
-      if (!el) return;
-      el.classList.remove(other);
-      el.classList.add(m.themeClass);
-    });
-  }
+  // a themeChanged message is handled by the shell's own script (webviewCommon)
   if (m.type === 'refreshFailed') {
     stopRefresh(String(m.message || ''));
   }
@@ -602,10 +593,6 @@ document.addEventListener('click', function (e) {
 `;
 }
 
-function themeClassFor(kind: vscode.ColorThemeKind): 'day-theme' | 'night-theme' {
-  return kind === vscode.ColorThemeKind.Light || kind === vscode.ColorThemeKind.HighContrastLight ? 'day-theme' : 'night-theme';
-}
-
 class NewsDetailPage {
   private readonly media: MediaBatchHost;
   /** A complete page (article, or its plain-layout variant) is on screen: a reload must not clear it. */
@@ -613,14 +600,8 @@ class NewsDetailPage {
 
   constructor(private panel: vscode.WebviewPanel, private url: string) {
     this.media = createMediaBatchHost(panel.webview);
-    // a colour theme change is applied in place by the page script
-    const themeSubscription = vscode.window.onDidChangeActiveColorTheme((theme) => {
-      this.post({ type: 'themeChanged', themeClass: themeClassFor(theme.kind) });
-    });
-    panel.onDidDispose(() => {
-      themeSubscription.dispose();
-      this.media.dispose();
-    });
+    // a colour theme change is applied in place by the shell's script (webviewCommon: followColorTheme)
+    panel.onDidDispose(() => this.media.dispose());
     panel.webview.onDidReceiveMessage((msg: { type: string; url?: string; src?: string }) => {
       if (this.media.handle(msg)) {
         return;

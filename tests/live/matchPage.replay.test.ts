@@ -140,7 +140,7 @@ function truth(packets: Packet[]): Truth {
 function stubEngine(pageHtml: string, script: Rec[]): { cursor: () => number; restart: () => void; calls: string[] } {
   const stub = { pos: 0, calls: [] as string[] };
   (engine as unknown as { getHtml: () => Promise<string> }).getHtml = async () => pageHtml;
-  (engine as unknown as { contextFetch: () => Promise<unknown> }).contextFetch = async (url: string, init?: { method?: string }) => {
+  (engine as unknown as { contextFetch: (url: string, init?: { method?: string }) => Promise<unknown> }).contextFetch = async (url: string, init?: { method?: string }) => {
     stub.calls.push(`${init?.method ?? 'GET'} ${url.includes('sid=') ? 'poll' : 'handshake'}`);
     while (stub.pos < script.length) {
       const rec = script[stub.pos++];
@@ -498,7 +498,7 @@ test('REPLAY: the real recording of match 2400898 — one merged score, keyed sc
       await page.evaluate(() => {
         (window as unknown as { __rows: Element[] }).__rows = Array.from(document.querySelectorAll('#playerTable tr.p-row'));
       });
-      const flushes = await page.evaluate(async (msgs) => {
+      const flushes = await page.evaluate(async (msgs: Posted[]) => {
         // every animation-frame flush shows up as one batch of DOM changes
         const table = document.getElementById('playerTable')!;
         let batches = 0;
@@ -514,7 +514,7 @@ test('REPLAY: the real recording of match 2400898 — one merged score, keyed sc
         await new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r)));
         obs.disconnect();
         return batches;
-      }, again as unknown);
+      }, again as unknown as Posted[]);
       const kept = await page.evaluate(() => {
         const prev = (window as unknown as { __rows: Element[] }).__rows;
         const now = Array.from(document.querySelectorAll('#playerTable tr.p-row'));

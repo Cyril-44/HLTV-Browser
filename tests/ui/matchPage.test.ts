@@ -25,6 +25,7 @@ import * as vscode from 'vscode';
 import { chromium, type Browser, type Page } from 'playwright-core';
 import { engine } from '../../src/hltv/engine';
 import { openMatchDetail } from '../../src/detail/matchPage';
+import { summarizeScoreboard } from '../../src/hltv/liveState';
 import { t } from '../../src/i18n';
 
 const ROOT = process.cwd();
@@ -50,6 +51,12 @@ const CASES: Case[] = [
   { name: 'upcoming', fixture: 'match-upcoming-2400672', url: '/matches/2400672/forze-reload-vs-lir-cct-2026-europe-series-15' },
   { name: 'tbd', fixture: 'match-tbd-2400796', url: '/matches/2400796/tbd-vs-tbd-pgl-major-singapore-2026' },
   { name: 'live', fixture: 'match-live2-2400898', url: '/matches/2400898/el-macaron-vs-desperategirls-cis-esports-league-cyberclash-women-season-1', live: true },
+  // five map cards: the widest row a series has
+  { name: 'bo5', fixture: 'match-done-bo5-2398757', url: '/matches/2398757/vitality-vs-mouz-esl-pro-league-season-24' },
+  { name: 'bo5-full', fixture: 'match-done-bo5-2400549', url: '/matches/2400549/rbls-vs-famalico-master-league-portugal-season-19' },
+  // live pages without a recording: the page's own state alone, the socket silent (what the user sees before the stream arrives)
+  { name: 'live-map1', fixture: 'match-live3-2400703', url: '/matches/2400703/fnatic-vs-alliance-rog-journey-winter-2026' },
+  { name: 'live-map3', fixture: 'match-live3-2400819', url: '/matches/2400819/spirit-academy-vs-lunacy-cct-2026-europe-series-16-closed-qualifier' },
 ];
 const WIDTHS = [360, 480, 768, 1100, 1440];
 
@@ -72,7 +79,7 @@ async function renderHost(c: Case): Promise<{ html: string; posted: Posted[] }> 
       .map((l) => JSON.parse(l) as { session?: string; kind?: string; status?: number; body?: string })
       .filter((r) => r.session === 'extension');
     let pos = 0;
-    (engine as unknown as { contextFetch: () => Promise<unknown> }).contextFetch = async (url: string, init?: { method?: string }) => {
+    (engine as unknown as { contextFetch: (url: string, init?: { method?: string }) => Promise<unknown> }).contextFetch = async (url: string, init?: { method?: string }) => {
       while (pos < script.length) {
         const rec = script[pos++];
         if (rec.kind === 'handshake' && !init && !url.includes('sid=')) {
@@ -89,6 +96,9 @@ async function renderHost(c: Case): Promise<{ html: string; posted: Posted[] }> 
       }
       return new Promise(() => undefined);
     };
+  } else {
+    // no recording for this page: a live page's socket stays silent — never the real engine
+    (engine as unknown as { contextFetch: () => Promise<unknown> }).contextFetch = () => new Promise(() => undefined);
   }
   for (const panel of vscode.window.__panels.splice(0)) {
     panel.dispose();
@@ -155,7 +165,7 @@ async function open(html: string, width: number, theme: 'dark' | 'light', messag
   });
   await page.goto(`file://${file}`, { waitUntil: 'load' });
   for (let i = 0; i < messages.length; i += 40) {
-    await page.evaluate((ms) => ms.forEach((m) => window.postMessage(m, '*')), messages.slice(i, i + 40) as unknown);
+    await page.evaluate((ms: Posted[]) => ms.forEach((m) => window.postMessage(m, '*')), messages.slice(i, i + 40) as unknown as Posted[]);
   }
   await settle(page);
   return {
@@ -334,6 +344,63 @@ test(
       assert.deepEqual(foreign, []);
       await page.context().close();
     }
+
+    // ---- finished BO5 grand final (Vitality 3 : 0 MOUZ): five cards, two of them never played ----
+    {
+      const { html, posted } = await renderHost(CASES[5]);
+      assert.ok(!posted.some((m) => m.type === 'scoreboard'), 'a finished match opens no live socket');
+      const { page, errors, foreign } = await open(html, 768, 'dark');
+      assert.equal(await text(page, '.toolbar-title h1'), 'Vitality vs MOUZ');
+      assert.equal(await text(page, '#seriesScore'), '3 : 0');
+      assert.equal(await text(page, '#phaseBadge'), t('match.phase.finished'));
+      const c = await cards(page);
+      assert.deepEqual(
+        c.map((x) => [x.name, x.score, x.badge]),
+        [
+          ['Cache', '13 - 8', t('match.badge.final')],
+          ['Inferno', '13 - 7', t('match.badge.final')],
+          ['Dust2', '16 - 12', t('match.badge.final')],
+          ['Mirage', '—', t('match.badge.notPlayed')],
+          ['Nuke', '—', t('match.badge.notPlayed')],
+        ],
+        'the fourth map and the leftover are listed as not played',
+      );
+      assert.deepEqual(
+        c.map((x) => x.sub),
+        ['7:5 · 6:3✓ Vitality', '9:3 · 4:4✓ Vitality', `7:5 · 5:7 · ${t('match.overtime', { score: '4:0' })}✓ Vitality`, '', ''],
+        'halves, the overtime, and the winner of every played map',
+      );
+      assert.equal(await page.locator('.map-btn').count(), 4, 'All maps + the three played ones');
+      assert.equal(await page.locator('.veto-list li').count(), 7);
+      assert.deepEqual(errors, []);
+      assert.deepEqual(foreign, []);
+      await page.context().close();
+    }
+
+    // ---- a live BO3 on its third map, before the stream arrives: the page's own state under "Connecting…" ----
+    {
+      const { html } = await renderHost(CASES[8]);
+      const { page, errors, foreign } = await open(html, 768, 'dark');
+      assert.equal(await text(page, '.toolbar-title h1'), 'Spirit Academy vs Lunacy');
+      assert.equal(await text(page, '#seriesScore'), '1 : 1', 'two finished maps: one each');
+      assert.equal(await text(page, '#phaseBadge'), t('match.phase.live'));
+      assert.equal(await text(page, '#liveStatus'), t('match.conn.connecting'));
+      assert.equal(await text(page, '#cmMap'), `${t('match.mapOf', { n: 3 })} · Ancient`);
+      assert.equal(await text(page, '#cmScore'), '4 : 8', 'the current map card carries the score the page prints');
+      assert.equal(await text(page, '#cmBadge'), t('match.phase.live'));
+      const c = await cards(page);
+      assert.deepEqual(
+        c.map((x) => [x.name, x.score, x.badge]),
+        [
+          ['Dust2', '13 - 10', t('match.badge.final')],
+          ['Mirage', '5 - 13', t('match.badge.final')],
+          ['Ancient', '4 - 8', t('match.phase.live')],
+        ],
+      );
+      assert.deepEqual(errors, []);
+      assert.deepEqual(foreign, []);
+      await page.context().close();
+    }
   },
 );
 
@@ -391,7 +458,7 @@ test(
     const { html, posted } = await renderHost(CASES[4]);
     const { page, errors, foreign, posted: fromPage } = await open(html, 768, 'dark', posted);
     const gen = posted.find((m) => m.type === 'score')!.generation!;
-    const lastScore = posted.filter((m) => m.type === 'score').slice(-1)[0];
+    const lastScore = posted.filter((m) => m.type === 'score').slice(-1)[0] as Posted & { view: Record<string, unknown> };
     const lastBoardMsg = posted.filter((m) => m.type === 'scoreboard').slice(-1)[0];
     assert.equal(await text(page, '#seriesScore'), '1 : 0');
     assert.equal(await text(page, '#liveStatus'), t('match.conn.live'));
@@ -507,6 +574,71 @@ test(
     assert.equal(await page.locator('#playerTable tr.p-row[data-pid]').count(), 10);
     assert.deepEqual(errors, []);
     assert.deepEqual(foreign, []);
+    await page.context().close();
+  },
+);
+
+test(
+  'round history after the side switch: the real board of match 2400819 (map 3, second half) gives every team its own first half',
+  { skip: SKIP, timeout: 60000 },
+  async (ctx) => {
+    const file = FIX('scorebot', 'match-live3-2400819.passive.jsonl');
+    if (!existsSync(file)) {
+      ctx.skip(`scorebot recording absent: ${file} (gitignored capture; re-run the capture script to recreate it)`);
+      return;
+    }
+    // the last board the official page received: Spirit Academy 4 : 11 Lunacy, round 15 — Spirit Academy started CT and play T now
+    const frames = (readFileSync(file, 'utf8').split('\n').filter(Boolean) as string[]).map((line) => JSON.parse(line) as { dir: string; data?: string });
+    const wires = frames
+      .filter((f) => f.dir === 'ws-in' && f.data?.startsWith('42'))
+      .map((f) => JSON.parse(f.data!.slice(2)) as [string, Record<string, unknown>])
+      .filter(([name]) => name === 'scoreboard')
+      .map(([, payload]) => payload);
+    const wire = wires[wires.length - 1];
+    const board = summarizeScoreboard(wire)!;
+    assert.deepEqual([board.teams.t.name, board.teams.ct.name, board.teams.t.score, board.teams.ct.score, board.startingCtId], ['Spirit Academy', 'Lunacy', 4, 11, 7900]);
+
+    const { html, posted } = await renderHost(CASES[8]);
+    // the page embeds the generation it was rendered for (DATA.gen) and drops every message of another one
+    const gen = Number(/"gen":(\d+)/.exec(html)![1]);
+    const { page, errors, foreign } = await open(html, 768, 'dark', posted);
+    await page.evaluate((m) => window.postMessage(m, '*'), { type: 'scoreboard', generation: gen, board, at: Date.now() });
+    await settle(page);
+
+    // what the page must print, straight from the wire: a team's own arrays (the ones under its CURRENT side),
+    // its side in a half from where it started — the first half is the one the old reading swapped
+    interface Outcome {
+      type: string;
+      roundOrdinal: number;
+      survivingPlayers: number;
+    }
+    const historyOf = (side: 'ct' | 't'): { firstHalf: Outcome[]; secondHalf: Outcome[] } => board.history[side];
+    const expectedRow = (team: string, own: { firstHalf: Outcome[]; secondHalf: Outcome[] }, sides: [string, string]): { team: string; cells: { won: boolean; title: string }[] } => {
+      const rounds = [...own.firstHalf, ...own.secondHalf];
+      return {
+        team,
+        cells: rounds.map((r, i) => {
+          const vars = { n: i + 1, team, side: sides[i < own.firstHalf.length ? 0 : 1], k: r.survivingPlayers };
+          return r.type === 'lost'
+            ? { won: false, title: t('match.roundLostTip', vars) }
+            : { won: true, title: t('match.roundWonTip', { ...vars, type: r.type.replace(/_/g, ' ') }) };
+        }),
+      };
+    };
+    const spirit = expectedRow('Spirit Academy', historyOf('t'), ['CT', 'T']);
+    const lunacy = expectedRow('Lunacy', historyOf('ct'), ['T', 'CT']);
+    assert.deepEqual([spirit.cells.filter((c) => c.won).length, lunacy.cells.filter((c) => c.won).length], [4, 11], '4 : 11 — and 4 + 11 = the 15 rounds the board has counted');
+
+    const printed = await page.evaluate(() =>
+      [...document.querySelectorAll('#roundHistory tr')].slice(1).map((tr) => ({
+        team: tr.querySelector('.rh-team')?.textContent ?? '',
+        cells: [...tr.querySelectorAll('td:not(.rh-gap)')].map((td) => ({ won: td.classList.contains('rh-w'), title: td.getAttribute('title') ?? '' })),
+      })),
+    );
+    assert.deepEqual(printed, [spirit, lunacy], 'team 1 on the first row, team 2 on the second, every round as the wire has it');
+    assert.deepEqual(errors, []);
+    assert.deepEqual(foreign, []);
+    await page.screenshot({ path: path.join(SHOTS, 'live-map3-real-board-dark-768.png'), fullPage: true });
     await page.context().close();
   },
 );

@@ -253,3 +253,98 @@ test(
     assert.deepEqual((await posted()).slice(3), [{ type: 'openLink', url: 'https://www.hltv.org' + PAGE_URL }]);
   },
 );
+
+test(
+  'layout report: answered only to the host\'s __layout request — overflow, theme, toolbar, slots; a media request turns the page\'s toggle first',
+  { skip: NO_CHROME, timeout: 60000 },
+  async () => {
+    const page = await openPage(
+      shellHtml(
+        'Report | HLTV',
+        `<button id="mediaToggle" class="media-toggle" data-on="0">Load media</button><h1>Report</h1><div class="wide" style="width:1500px;height:4px"></div><span class="hltv-native"><span class="media-slot is-box" data-kind="image" data-state="loaded"></span><span class="media-slot" data-kind="image" data-state="idle"></span><img src="https://xyz.vscode-webview.net/vscode-resource/a.png"><img src="https://img-cdn.hltv.org/b.png"></span>${TOGGLE_HANDLER}`,
+        CSP_SOURCE,
+        PAGE_URL,
+      ),
+    );
+    /** A message of the page → host protocol; a layout report as webviewCommon.ts writes it. */
+    interface Layout {
+      heading: string;
+      loading: boolean;
+      width: number;
+      scrollWidth: number;
+      offenders?: string[];
+      themeClass: string;
+      darkScheme: boolean;
+      error: string;
+      empty: string;
+      notice: string;
+      font: string;
+      images: { total: number; remote: number; proxied: number };
+      toolbar: string[];
+      slots: Record<string, number>;
+    }
+    interface Posted {
+      type: string;
+      id?: number;
+      report?: Layout;
+    }
+    const posted = (): Promise<Posted[]> => page.evaluate((): Posted[] => (window as unknown as { __posted: Posted[] }).__posted);
+    const ask = (message: unknown): Promise<void> => page.evaluate((m) => window.postMessage(m, '*'), message);
+    /** Waits for the report of request `id` and hands back everything posted so far. */
+    const answered = async (id: number): Promise<{ messages: Posted[]; report: Layout | undefined }> => {
+      await page.waitForFunction((n) => (window as unknown as { __posted: Posted[] }).__posted.some((m) => m.id === n), id, { timeout: 5000 });
+      const messages = await posted();
+      return { messages, report: messages.find((m) => m.id === id)?.report };
+    };
+
+    // a message of another name is not a request
+    await ask({ type: 'layout', id: 1 });
+    await page.evaluate(() => new Promise<void>((r) => requestAnimationFrame(() => requestAnimationFrame(() => setTimeout(r, 0)))));
+    assert.deepEqual(await posted(), [], 'nothing is posted unless the host asks');
+
+    await ask({ type: '__layout', id: 7 });
+    const { report } = await answered(7);
+    assert.ok(report, 'the report carries the id of its request');
+    assert.deepEqual([report.heading, report.loading, report.width], ['Report', false, 768]);
+    assert.ok(Number(report.scrollWidth) >= 1500, `the 1500px element makes the ${report.scrollWidth}px wide document scroll`);
+    assert.equal(report.offenders?.length, 1, 'what sticks out of the page, by element — the page\'s own padding is not an offender');
+    assert.match(String(report.offenders?.[0]), /^div\.wide right=\d+$/);
+    assert.deepEqual([report.themeClass, report.darkScheme, report.error, report.empty, report.notice], ['', false, '', '', '']);
+    assert.equal(typeof report.font, 'string');
+    // a proxied file comes from the webview's own origin, a direct load from anywhere else (both aborted here: counted as broken)
+    assert.deepEqual([report.images.total, report.images.remote, report.images.proxied], [2, 1, 1], 'what a media-on page is judged by');
+    assert.deepEqual([report.toolbar, report.slots], [['mediaToggle', 'btnRefresh', 'btnOpenHLTV'], { loaded: 1, idle: 1 }]);
+
+    await ask({ type: '__layout', id: 8, media: 'on' });
+    await answered(8);
+    assert.equal(await page.evaluate(() => document.getElementById('mediaToggle')?.dataset.on), '1', 'the request turned the page\'s toggle before measuring');
+    assert.equal(await page.evaluate(() => document.body.classList.contains('media-on')), true);
+    await ask({ type: '__layout', id: 9, media: 'on' });
+    await answered(9);
+    assert.equal(await page.evaluate(() => document.getElementById('mediaToggle')?.dataset.on), '1', 'already on: not flipped off');
+    await ask({ type: '__layout', id: 10, media: 'off' });
+    const { messages } = await answered(10);
+    assert.equal(await page.evaluate(() => document.getElementById('mediaToggle')?.dataset.on), '0');
+    assert.equal(messages.length, 4, 'one report per request');
+  },
+);
+
+test(
+  'chrome: a themeChanged message swaps the theme class in place — on <html> and on every native root that carries one',
+  { skip: NO_CHROME, timeout: 60000 },
+  async () => {
+    const page = await openPage(shellHtml('T | HLTV', '<div class="hltv-native night-theme event-stages"><p>x</p></div><div class="hltv-native"><p>y</p></div>', CSP_SOURCE, PAGE_URL, 'night-theme'));
+    const classes = (): Promise<string[]> => page.evaluate(() => [document.documentElement, ...document.querySelectorAll('.hltv-native')].map((el) => el.className.trim().split(/\s+/).sort().join(' ')));
+    const tell = async (themeClass: string): Promise<void> => {
+      await page.evaluate((m) => window.postMessage(m, '*'), { type: 'themeChanged', themeClass });
+      await page.evaluate(() => new Promise<void>((r) => requestAnimationFrame(() => requestAnimationFrame(() => setTimeout(r, 0)))));
+    };
+    assert.deepEqual(await classes(), ['night-theme', 'event-stages hltv-native night-theme', 'hltv-native']);
+    await tell('solarized');
+    assert.deepEqual(await classes(), ['night-theme', 'event-stages hltv-native night-theme', 'hltv-native'], 'an unknown theme class is ignored');
+    await tell('day-theme');
+    assert.deepEqual(await classes(), ['day-theme', 'day-theme event-stages hltv-native', 'hltv-native'], 'every element that carried the theme class has the new one; an unthemed root stays as it is');
+    await tell('night-theme');
+    assert.deepEqual(await classes(), ['night-theme', 'event-stages hltv-native night-theme', 'hltv-native'], 'and back');
+  },
+);

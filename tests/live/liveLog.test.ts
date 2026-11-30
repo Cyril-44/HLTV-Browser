@@ -1,10 +1,14 @@
 /**
- * Kill-log formatting: the real scorebot stream of match 2400898 (A/B capture,
- * extension session, 21 poll replies = one newest-first backlog of 689 items +
- * 20 live batches) played through the formatter, plus SYNTHETIC unit cases for
- * the batch orders the recording happens not to contain.
+ * Kill-log formatting: the real scorebot stream of two matches played through
+ * the formatter, plus SYNTHETIC unit cases for the batch orders the recordings
+ * happen not to contain.
  *
- * The recording is a gitignored local file: these tests skip when it is absent.
+ *  - match 2400898, the extension session (A/B capture: 21 poll replies = one
+ *    newest-first backlog of 689 items + 20 live batches, one map);
+ *  - match 2400819, the official page's WebSocket stream (a 2811-item backlog
+ *    covering three maps with their warmups and restarts, then one-item batches).
+ *
+ * The recordings are gitignored local files: these tests skip when they are absent.
  * Every count below is recomputed from the file, never hard-coded.
  */
 import * as assert from 'node:assert/strict';
@@ -14,8 +18,6 @@ import { test } from 'node:test';
 import { KillLogFormatter, LogLine, formatLogItem, formatLogItems, normalizeReplay } from '../../src/hltv/liveLog';
 import { LogItem } from '../../src/hltv/types';
 import { t as tr } from '../../src/i18n';
-
-const RECORDING = resolve(process.cwd(), 'tests', 'fixtures', 'scorebot', 'scorebot-ab-2400898.jsonl');
 
 interface Recorded {
   session: string;
@@ -31,45 +33,84 @@ interface Stream {
   items: LogItem[];
 }
 
-/** The extension session's poll replies, decoded into socket.io log batches. */
-function loadStream(): Stream | null {
-  if (!existsSync(RECORDING)) {
-    return null;
-  }
-  const records = (readFileSync(RECORDING, 'utf8').split('\n').filter(Boolean) as string[]).map((line) => JSON.parse(line) as Recorded);
-  const batches: LogItem[][] = [];
-  for (const record of records) {
-    if (record.session !== 'extension' || record.kind !== 'poll') {
-      continue;
-    }
-    for (const packet of record.body.split('\x1e')) {
-      if (!packet.startsWith('42')) {
-        continue;
-      }
-      const [name, payload] = JSON.parse(packet.slice(2)) as [string, unknown];
-      if (name !== 'log') {
-        continue;
-      }
-      const parsed = typeof payload === 'string' ? JSON.parse(payload) : payload;
-      const items = (parsed as { log?: unknown } | null)?.log;
-      if (Array.isArray(items)) {
-        batches.push(items as LogItem[]);
-      }
-    }
-  }
-  const [backlog, ...live] = batches;
-  return { batches, items: [...[...backlog].reverse(), ...live.flat()] };
-}
-
 const typeOf = (item: LogItem): string => String(Object.keys(item)[0] ?? '');
 const valueOf = (item: LogItem): Record<string, unknown> => Object.values(item)[0] as Record<string, unknown>;
-const skipWithoutRecording = (ctx: { skip(message?: string): void }, stream: Stream | null): boolean => {
-  if (stream) {
-    return false;
+
+/** The `log` batches of socket.io packets: `42["log","{…}"]` either bare (a WebSocket frame) or behind a length prefix (a polling reply). */
+function logBatchesOf(payload: string): LogItem[][] {
+  const batches: LogItem[][] = [];
+  for (const packet of payload.split('\x1e')) {
+    if (!packet.startsWith('42') || /^\d+$/.test(packet)) {
+      continue; // length prefixes, pings, the upgrade probe
+    }
+    const [name, body] = JSON.parse(packet.slice(2)) as [string, unknown];
+    if (name !== 'log') {
+      continue;
+    }
+    const parsed = typeof body === 'string' ? JSON.parse(body) : body;
+    const items = (parsed as { log?: unknown } | null)?.log;
+    if (Array.isArray(items)) {
+      batches.push(items as LogItem[]);
+    }
   }
-  ctx.skip(`scorebot recording absent: ${RECORDING} (gitignored capture; re-run the capture script to recreate it)`);
-  return true;
+  return batches;
+}
+
+/** Two real matches, two transports: the extension's own polling session of match 2400898 (464 kills), and the official page's WebSocket stream of match 2400819 (1878 kills over three maps, warmups and restarts included). */
+interface Recording {
+  file: string;
+  load: () => Stream | null;
+}
+const ofBatches = (batches: LogItem[][]): Stream => {
+  const [backlog, ...live] = batches;
+  return { batches, items: [...[...backlog].reverse(), ...live.flat()] };
 };
+const RECORDINGS: Recording[] = [
+  {
+    file: resolve(process.cwd(), 'tests', 'fixtures', 'scorebot', 'scorebot-ab-2400898.jsonl'),
+    load: (): Stream | null => {
+      if (!existsSync(RECORDINGS[0].file)) {
+        return null;
+      }
+      const records = (readFileSync(RECORDINGS[0].file, 'utf8').split('\n').filter(Boolean) as string[]).map((line) => JSON.parse(line) as Recorded);
+      const batches: LogItem[][] = [];
+      for (const record of records) {
+        if (record.session === 'extension' && record.kind === 'poll') {
+          batches.push(...logBatchesOf(record.body));
+        }
+      }
+      return ofBatches(batches);
+    },
+  },
+  {
+    file: resolve(process.cwd(), 'tests', 'fixtures', 'scorebot', 'match-live3-2400819.passive.jsonl'),
+    load: (): Stream | null => {
+      const file = RECORDINGS[1].file;
+      if (!existsSync(file)) {
+        return null;
+      }
+      type Frame = { dir: string; url: string; body?: string | null; data?: string };
+      const frames = (readFileSync(file, 'utf8').split('\n').filter(Boolean) as string[]).map((line) => JSON.parse(line) as Frame);
+      const batches: LogItem[][] = [];
+      for (const frame of frames) {
+        if (frame.dir === 'ws-in' && frame.data) {
+          batches.push(...logBatchesOf(frame.data)); // the stream after the upgrade: one packet per frame
+        } else if (frame.dir === 'in' && frame.url.includes('socket.io') && frame.body) {
+          batches.push(...logBatchesOf(frame.body)); // what arrived over polling before the upgrade
+        }
+      }
+      return ofBatches(batches);
+    },
+  },
+];
+
+/** Skips the test when its recording is absent; from the call on, the stream is one. */
+function skipWithoutRecording(ctx: { skip(message?: string): void }, stream: Stream | null, file: string): asserts stream is Stream {
+  if (stream) {
+    return;
+  }
+  ctx.skip(`scorebot recording absent: ${file} (gitignored capture; re-run the capture script to recreate it)`);
+}
 
 /** What the page does with the formatter: replay once, then every live batch, the round counter carried over. */
 function render(batches: LogItem[][], format: (items: LogItem[], startRound: number) => LogLine[]): LogLine[] {
@@ -83,11 +124,17 @@ function render(batches: LogItem[][], format: (items: LogItem[], startRound: num
   return lines;
 }
 
-test('REPLAY: match 2400898 — every kill, every assist on its own kill, every flag, every separator', (ctx) => {
-  const stream = loadStream();
-  if (skipWithoutRecording(ctx, stream)) {
-    return;
-  }
+test('REPLAY: match 2400898, the extension session — every kill, every assist on its own kill, every flag, every separator', (ctx) => {
+  replayRecordedLog(ctx, RECORDINGS[0]);
+});
+
+test('REPLAY: match 2400819, the official page — every kill, every assist on its own kill, every flag, every separator', (ctx) => {
+  replayRecordedLog(ctx, RECORDINGS[1]);
+});
+
+function replayRecordedLog(ctx: { skip(message?: string): void }, recording: Recording): void {
+  const stream = recording.load();
+  skipWithoutRecording(ctx, stream, recording.file);
   const { batches, items } = stream;
   assert.ok(batches.length > 1 && items.length > 500, `${items.length} items in ${batches.length} batches`);
   const of = (type: string): LogItem[] => items.filter((item) => typeOf(item) === type);
@@ -190,15 +237,21 @@ test('REPLAY: match 2400898 — every kill, every assist on its own kill, every 
   assert.equal(lines.filter((l) => l.type === 'join').length, of('PlayerJoin').length);
   assert.equal(lines.filter((l) => l.type === 'quit').length, of('PlayerQuit').length);
   assert.equal(lines.filter((l) => l.type === 'suicide').length, of('Suicide').length);
-  // the one announcement that may collapse: the same "Match started" twice in a row
+  // the one announcement that may collapse: the same map's "Match started" twice in a row (a warmup loop).
+  // Two different maps announced back to back — the veto of the next map right after a restart — are two announcements.
   const started = of('MatchStarted');
-  const repeatedStarts = started.filter((item, i) => i > 0 && typeOf(items[items.indexOf(started[i - 1]) + 1]) === 'MatchStarted').length;
+  const repeatedStarts = items.filter((item, i) => typeOf(item) === 'MatchStarted' && typeOf(items[i - 1] ?? {}) === 'MatchStarted' && valueOf(item).map === valueOf(items[i - 1]).map).length;
   assert.equal(lines.filter((l) => l.type === 'match-start').length, started.length - repeatedStarts);
 
   // — order: the replay starts at the oldest event and the stream ends at the newest —
-  assert.equal(typeOf(items[0]), 'PlayerJoin');
-  assert.equal(lines[0].type, 'join');
-  assert.ok(lines[0].text.includes(String(valueOf(items[0]).playerNick)), 'first line = oldest event');
+  // the oldest item of a backlog is what founded the match: the first player to
+  // join, or (a backlog cut off at its cap) the "Match started" of a warmup loop
+  const oldest = items[0];
+  assert.ok(['PlayerJoin', 'MatchStarted'].includes(typeOf(oldest)), `the backlog opens on a founding event, not on "${typeOf(oldest)}"`);
+  assert.equal(lines[0].type, typeOf(oldest) === 'PlayerJoin' ? 'join' : 'match-start');
+  if (typeOf(oldest) === 'PlayerJoin') {
+    assert.ok(lines[0].text.includes(String(valueOf(oldest).playerNick)), 'first line = oldest event');
+  }
   const newest = valueOf(items[items.length - 1]);
   const newestType = typeOf(items[items.length - 1]);
   const last = lines[lines.length - 1];
@@ -240,7 +293,7 @@ test('REPLAY: match 2400898 — every kill, every assist on its own kill, every 
       assert.equal(roundOfKill.get(valueOf(item).eventId as number), expectedRound[index]);
     }
   });
-});
+}
 
 // ---- SYNTHETIC cases: every id, nick and event below is invented ----
 
@@ -382,10 +435,8 @@ test('normalizeReplay flips a newest-first backlog and leaves an oldest-first ba
   const warmup: LogItem[] = [kill(1, 'k', 'v'), { MatchStarted: { map: 'de_cache' } }];
   assert.deepEqual(normalizeReplay(warmup), [...warmup].reverse());
 
-  const stream = loadStream();
-  if (skipWithoutRecording(ctx, stream)) {
-    return;
-  }
+  const stream = RECORDINGS[0].load();
+  skipWithoutRecording(ctx, stream, RECORDINGS[0].file);
   const backlog = stream.batches[0];
   const flipped = normalizeReplay(backlog);
   assert.equal(flipped.length, backlog.length);

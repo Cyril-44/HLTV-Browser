@@ -50,6 +50,8 @@ const arg = (name: string, fallback: string): string => {
 };
 const QUEUE = arg('--queue', '/tmp/hltv-audit/capture-queue.jsonl');
 const GAP_MS = Number(arg('--gap', '7000'));
+/** How long a page may sit on the challenge before it counts as blocked: polls of 1.5 s. The checkbox of an interactive challenge shows up only after ~80 s, so a run with a human at the desk passes --polls=120. */
+const REAL_SITE_POLLS = Number(arg('--polls', '40'));
 const BROWSER = arg('--browser', path.join(os.homedir(), 'chrome', 'linux-153.0.8010.47', 'chrome-linux64', 'chrome'));
 /** Persistent profile dir (a copy of ~/.config/google-chrome-for-testing). */
 const PROFILE = arg('--profile', '');
@@ -65,6 +67,8 @@ interface Entry {
   matchId?: number;
   seconds?: number;
   token?: string;
+  /** op "media": how many real images to time */
+  count?: number;
 }
 
 interface IndexEntry {
@@ -244,12 +248,17 @@ async function gotoRealSite(page: Page, url: string): Promise<{ ok: boolean; cha
   const started = Date.now();
   await page.goto(url, { waitUntil: 'domcontentloaded', timeout: 60000 });
   let challenged = false;
-  for (let i = 0; i < 40; i++) {
+  for (let i = 0; i < REAL_SITE_POLLS; i++) {
     const html = await page.content().catch(() => '');
     if (isRealSite(html)) {
       return { ok: true, challenged, loadMs: Date.now() - started };
     }
     challenged = true;
+    if (i % 20 === 4) {
+      // what the window shows, for whoever may be clicking a checkbox in it
+      const shown = await page.evaluate(() => (document.body?.innerText ?? '').replace(/\s+/g, ' ').slice(0, 70)).catch(() => '?');
+      log(`  …still on the challenge after ${Math.round((Date.now() - started) / 1000)}s: "${shown}"`);
+    }
     await page.waitForTimeout(1500).catch(() => undefined);
   }
   return { ok: false, challenged, loadMs: Date.now() - started };
@@ -407,7 +416,8 @@ async function recordScorebot(context: BrowserContext, e: Entry): Promise<void> 
         { url, init, timeoutMs },
       );
     const t0 = Date.now();
-    const rec = (o: Record<string, unknown>): void => append(file, { t: Date.now() - t0, ...o });
+    // `wall` is the absolute time of the record: another measurement can align its own phases to this file
+    const rec = (o: Record<string, unknown>): void => append(file, { t: Date.now() - t0, wall: Date.now(), ...o });
     const base = `${SCOREBOT}/socket.io/?EIO=4&transport=polling`;
 
     /** One polling-only socket session; `subscribe` sends the readyFor* posts. */
@@ -479,8 +489,159 @@ async function recordScorebot(context: BrowserContext, e: Entry): Promise<void> 
 }
 
 // ---------------------------------------------------------------------------
+// op "media": real-network image timings on the passed session. The same
+// real images are fetched twice from a page on the site's origin with the
+// engine's in-page fetch: the old way (one at a time, 150 ms apart) and the
+// bounded queue (4 at a time). cache: 'reload' keeps the browser cache out
+// of the comparison; the overlap is counted on the Node side, where the
+// engine's queue lives too.
+// ---------------------------------------------------------------------------
+interface ImageTiming {
+  ok: boolean;
+  ms: number;
+  ct: string;
+  bytes?: number;
+  status?: number;
+  error?: string;
+}
+
+async function measureMedia(context: BrowserContext, e: Entry): Promise<void> {
+  const count = e.count ?? 20;
+  const page = await context.newPage();
+  try {
+    if (!(await gotoRealSite(page, e.url)).ok) {
+      log(`${e.name}: page blocked — no media measured`);
+      return;
+    }
+    const urls = await page.evaluate((n: number) => {
+      const out: string[] = [];
+      for (const img of document.querySelectorAll('img[src]')) {
+        const src = (img as HTMLImageElement).src;
+        if (/^https:\/\/img-cdn\.hltv\.org\//.test(src) && !out.includes(src)) {
+          out.push(src);
+        }
+        if (out.length >= n) {
+          break;
+        }
+      }
+      return out;
+    }, count);
+    if (!urls.length) {
+      log(`${e.name}: no img-cdn images on ${e.url}`);
+      return;
+    }
+    const fetchOne = (url: string): Promise<ImageTiming> =>
+      page.evaluate(async (u: string) => {
+        const t0 = performance.now();
+        try {
+          const r = await fetch(u, { credentials: 'omit', cache: 'reload' });
+          const ct = r.headers.get('content-type') ?? '';
+          if (!r.ok) {
+            return { ok: false, ms: performance.now() - t0, ct, status: r.status };
+          }
+          const bytes = (await r.arrayBuffer()).byteLength;
+          return { ok: /^image\//.test(ct), ms: performance.now() - t0, ct, bytes };
+        } catch (err) {
+          return { ok: false, ms: performance.now() - t0, ct: '', status: 0, error: String(err).slice(0, 60) };
+        }
+      }, url);
+
+    // the old loop: each image waited for the previous one, plus 150 ms
+    const serialStart = Date.now();
+    const serial: ImageTiming[] = [];
+    for (const u of urls) {
+      serial.push(await fetchOne(u));
+      await sleep(150);
+    }
+    const serialMs = Date.now() - serialStart;
+
+    // the bounded queue: 4 at a time
+    const concurrentStart = Date.now();
+    const queue = urls.map((url, index) => ({ url, index }));
+    const concurrent: ImageTiming[] = new Array(urls.length);
+    let inFlight = 0;
+    let busiest = 0;
+    const worker = async (): Promise<void> => {
+      for (let item = queue.shift(); item; item = queue.shift()) {
+        inFlight++;
+        busiest = Math.max(busiest, inFlight);
+        concurrent[item.index] = await fetchOne(item.url);
+        inFlight--;
+      }
+    };
+    await Promise.all(Array.from({ length: Math.min(4, urls.length) }, () => worker()));
+    const concurrentMs = Date.now() - concurrentStart;
+
+    const types = [...new Set([...serial, ...concurrent].filter((t) => t.ok).map((t) => t.ct))];
+    const bytes = serial.reduce((n, t) => n + (t.bytes ?? 0), 0);
+    mkdirSync(path.join(FIXTURES, 'media'), { recursive: true });
+    const result = { page: e.url, capturedAt: new Date().toISOString(), count: urls.length, bytes, serialMs, concurrentMs, busiest, types, serial, concurrent, urls };
+    writeFileSync(path.join(FIXTURES, 'media', `${e.name}.json`), JSON.stringify(result, null, 1) + '\n');
+    log(
+      `${e.name}: ${urls.length} images (${(bytes / 1024).toFixed(0)} KB, ${types.join(', ')}) — serial+150ms ${serialMs} ms · 4 at a time ${concurrentMs} ms (max overlap ${busiest}) · ` +
+        `ok ${serial.filter((t) => t.ok).length}/${concurrent.filter((t) => t.ok).length}`,
+    );
+  } finally {
+    await page.close().catch(() => undefined);
+  }
+}
+
+// ---------------------------------------------------------------------------
 // op "text": a stylesheet or script exactly as served (the browser renders it as text)
 // ---------------------------------------------------------------------------
+// ---------------------------------------------------------------------------
+// op "starve": does an image batch delay the live scorebot polling? A scorebot
+// session of `matchId` polls for `seconds`; after 15 undisturbed seconds the
+// media measurement (two full image batches) runs on another page of the
+// same browser while the polling goes on. The poll gaps of the two phases
+// are compared.
+// ---------------------------------------------------------------------------
+async function measureStarvation(context: BrowserContext, e: Entry): Promise<void> {
+  if (!e.matchId || !e.seconds) {
+    log(`${e.name}: starve op needs matchId + seconds`);
+    return;
+  }
+  const recording = path.join(SCOREBOT_DIR, `${e.name}-scorebot.jsonl`);
+  const scorebotRun = recordScorebot(context, { ...e, name: `${e.name}-scorebot`, op: 'scorebot' });
+  await sleep(15_000);
+  const mediaStart = Date.now();
+  await measureMedia(context, e);
+  const mediaEnd = Date.now();
+  await scorebotRun;
+  // absolute arrival times (ms since the epoch) of every poll reply
+  const arrivals: number[] = [];
+  for (const line of readFileSync(recording, 'utf8').split('\n')) {
+    if (!line) {
+      continue;
+    }
+    try {
+      const rec = JSON.parse(line) as { wall?: number; kind?: string };
+      if (rec.kind === 'poll' && rec.wall) {
+        arrivals.push(rec.wall);
+      }
+    } catch {
+      // a torn last line
+    }
+  }
+  const gaps = (from: number, to: number): number[] => {
+    const inside = arrivals.filter((t) => t >= from && t <= to);
+    return inside.slice(1).map((t, i) => t - inside[i]);
+  };
+  const stats = (g: number[]): string => {
+    if (!g.length) {
+      return 'no polls';
+    }
+    const sorted = [...g].sort((a, b) => a - b);
+    return `n=${g.length} median ${sorted[Math.floor(sorted.length / 2)]} ms max ${sorted[sorted.length - 1]} ms`;
+  };
+  const before = gaps(mediaStart - 15_000, mediaStart);
+  const during = gaps(mediaStart, mediaEnd);
+  mkdirSync(path.join(FIXTURES, 'media'), { recursive: true });
+  const out = { matchId: e.matchId, polls: arrivals.length, mediaMs: mediaEnd - mediaStart, before, during };
+  writeFileSync(path.join(FIXTURES, 'media', `${e.name}-gaps.json`), JSON.stringify(out, null, 1) + '\n');
+  log(`${e.name}: ${arrivals.length} polls · image batches took ${mediaEnd - mediaStart} ms · poll gap in the 15 s before them: ${stats(before)} · while they ran: ${stats(during)}`);
+}
+
 async function saveText(context: BrowserContext, e: Entry): Promise<void> {
   const dir = path.join(FIXTURES, 'text');
   mkdirSync(dir, { recursive: true });
@@ -558,6 +719,10 @@ async function main(): Promise<void> {
     try {
       if (e.op === 'scorebot') {
         await recordScorebot(context, e);
+      } else if (e.op === 'media') {
+        await measureMedia(context, e);
+      } else if (e.op === 'starve') {
+        await measureStarvation(context, e);
       } else if (e.op === 'text') {
         if (!e.name || !/^https:\/\/(www|resources)\.hltv\.org\//.test(e.url ?? '')) {
           log(`text op needs name + an www/resources.hltv.org url: ${e.name}`);

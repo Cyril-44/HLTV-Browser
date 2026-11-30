@@ -407,7 +407,7 @@ function parsePastMatches($: CheerioAPI): TeamPastMatches[] {
     if (!team) {
       continue;
     }
-    const matches = [];
+    const matches: TeamPastMatches['matches'] = [];
     for (const tr of $box.find('.past-matches-table tr')) {
       const $tr = $(tr);
       const scoreCell = $tr.find('.past-matches-score a').first();

@@ -15,13 +15,15 @@ import { normalizeReplay, formatLogItems } from '../src/hltv/liveLog';
 test('vscode stand-in: i18n follows vscode.env.language', () => {
   assert.equal(vscode.env.language, 'zh-cn');
   assert.equal(t('match.maps'), '地图');
-  vscode.env.language = 'en';
+  // read-only on the real API: the stand-in lets a test set it
+  const env = vscode.env as unknown as { language: string };
+  env.language = 'en';
   try {
     assert.equal(t('match.maps'), 'Maps');
     assert.equal(t('view.loadError', { msg: 'x' }), 'Load failed: x');
     assert.equal(t('card.mapOngoing'), ' (live)');
   } finally {
-    vscode.env.language = 'zh-cn';
+    env.language = 'zh-cn';
   }
   assert.equal(webviewStrings().alive, '存活');
 });

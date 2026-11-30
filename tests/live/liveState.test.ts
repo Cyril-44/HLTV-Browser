@@ -19,6 +19,7 @@ import { existsSync, readFileSync } from 'node:fs';
 import { resolve } from 'node:path';
 import { test } from 'node:test';
 import { mapDisplayName, mapScoreText, mergeMatchMaps, parseBestOf, summarizeScoreboard } from '../../src/hltv/liveState';
+import { PlayerLive } from '../../src/hltv/liveState';
 import { MatchDetail, ScoreFrame } from '../../src/hltv/types';
 import { parseMatchPage } from '../../src/hltv/parse/matchPage';
 
@@ -83,6 +84,36 @@ const of = (events: WireEvent[], name: string): unknown[] => events.filter((e) =
 
 const A_B_RECORDING = fixture('scorebot', 'scorebot-ab-2400898.jsonl');
 const PASSIVE_2400898 = fixture('scorebot', 'match-live2-2400898.passive.jsonl');
+/** The official page's WebSocket stream while match 2400819 was on its third map: 72 scoreboard frames, no score frame of its own. */
+const PASSIVE_2400819 = fixture('scorebot', 'match-live3-2400819.passive.jsonl');
+
+/** A wire player exactly as summarizeScoreboard() must hand him back (field renaming aside, nothing added, nothing dropped). */
+const asWirePlayer = (p: Record<string, unknown>): PlayerLive => ({
+  dbId: p.dbId as number,
+  steamId: p.steamId as string,
+  name: p.name as string,
+  nick: p.nick as string,
+  hp: p.hp as number,
+  alive: p.alive as boolean,
+  money: p.money as number,
+  kills: p.score as number,
+  deaths: p.deaths as number,
+  assists: p.assists as number,
+  adr: p.damagePrRound as number,
+  headshots: p.headshots as number,
+  primaryWeapon: typeof p.primaryWeapon === 'string' ? p.primaryWeapon : null,
+  kevlar: p.kevlar as boolean,
+  helmet: p.helmet as boolean,
+  defuseKit: p.hasDefusekit as boolean,
+  equipmentValue: p.equipmentValue as number,
+  kast: (p.advancedStats as Record<string, unknown>).kast as number,
+  entryKills: (p.advancedStats as Record<string, unknown>).entryKills as number,
+  entryDeaths: (p.advancedStats as Record<string, unknown>).entryDeaths as number,
+  multiKillRounds: (p.advancedStats as Record<string, unknown>).multiKillRounds as number,
+  oneOnXWins: (p.advancedStats as Record<string, unknown>).oneOnXWins as number,
+  flashAssists: (p.advancedStats as Record<string, unknown>).flashAssists as number,
+  trades: (p.advancedStats as Record<string, unknown>).trades as number,
+});
 
 // ---- SYNTHETIC builders: ids, teams and every number below are invented ----
 
@@ -119,7 +150,8 @@ const liveMap = (map: string, over: boolean, a: number, b: number, first?: Score
   secondHalf: second ?? null,
 });
 
-const frame = (wins: Record<string, number>, mapScores: Record<string, ReturnType<typeof liveMap>>): ScoreFrame => ({ listId: 1, wins, mapScores, forcedLive: false });
+/** A `score` frame: `mapScores` typed as the wire type, so a map may carry an overtime block too. */
+const frame = (wins: Record<string, number>, mapScores: ScoreFrame['mapScores']): ScoreFrame => ({ listId: 1, wins, mapScores, forcedLive: false });
 
 const brief = (state: { phase: string; seriesScore1: number; seriesScore2: number; currentMap: number | null }): string =>
   `${state.phase} ${state.seriesScore1}-${state.seriesScore2} current=${state.currentMap}`;
@@ -270,34 +302,8 @@ test('REPLAY: summarizeScoreboard on real scoreboard frames', (ctx) => {
   assert.deepEqual([snapshot.teams.ct.players.length, snapshot.teams.t.players.length], [5, 5]);
 
   // every player exactly as the frame has him — TERRORIST → t, CT → ct
-  const expected = (p: Record<string, unknown>) => ({
-    dbId: p.dbId,
-    steamId: p.steamId,
-    name: p.name,
-    nick: p.nick,
-    hp: p.hp,
-    alive: p.alive,
-    money: p.money,
-    kills: p.score,
-    deaths: p.deaths,
-    assists: p.assists,
-    adr: p.damagePrRound,
-    headshots: p.headshots,
-    primaryWeapon: typeof p.primaryWeapon === 'string' ? p.primaryWeapon : null,
-    kevlar: p.kevlar,
-    helmet: p.helmet,
-    defuseKit: p.hasDefusekit,
-    equipmentValue: p.equipmentValue,
-    kast: (p.advancedStats as Record<string, unknown>).kast,
-    entryKills: (p.advancedStats as Record<string, unknown>).entryKills,
-    entryDeaths: (p.advancedStats as Record<string, unknown>).entryDeaths,
-    multiKillRounds: (p.advancedStats as Record<string, unknown>).multiKillRounds,
-    oneOnXWins: (p.advancedStats as Record<string, unknown>).oneOnXWins,
-    flashAssists: (p.advancedStats as Record<string, unknown>).flashAssists,
-    trades: (p.advancedStats as Record<string, unknown>).trades,
-  });
-  assert.deepEqual(snapshot.teams.t.players, (wire.TERRORIST as Record<string, unknown>[]).map(expected));
-  assert.deepEqual(snapshot.teams.ct.players, (wire.CT as Record<string, unknown>[]).map(expected));
+  assert.deepEqual(snapshot.teams.t.players, (wire.TERRORIST as Record<string, unknown>[]).map(asWirePlayer));
+  assert.deepEqual(snapshot.teams.ct.players, (wire.CT as Record<string, unknown>[]).map(asWirePlayer));
   const noPrimary = (wire.TERRORIST as Record<string, unknown>[]).concat(wire.CT as Record<string, unknown>[]).filter((p) => typeof p.primaryWeapon !== 'string');
   assert.ok(noPrimary.length >= 1, 'the frame has a player without a primary weapon');
   assert.equal([...snapshot.teams.t.players, ...snapshot.teams.ct.players].filter((p) => p.primaryWeapon === null).length, noPrimary.length, 'absent key → null, never a fabricated weapon');
@@ -327,6 +333,102 @@ test('REPLAY: summarizeScoreboard on real scoreboard frames', (ctx) => {
   assert.equal(summarizeScoreboard([1, 2, 3]), null);
   assert.equal(summarizeScoreboard({ TERRORIST: [] }), null, 'CT missing');
   assert.equal(summarizeScoreboard({ TERRORIST: [], CT: 'x' }), null);
+});
+
+test('REPLAY: match 2400819 on its third map — the official page\'s 72 scoreboard frames: every player as the wire has him, the round clock, the page state from the board alone', (ctx) => {
+  const events = passiveEvents(ctx, PASSIVE_2400819);
+  const detail = events ? page(ctx, 'match-live3-2400819') : null;
+  if (!events || !detail) {
+    return;
+  }
+  const boards = of(events, 'scoreboard') as Record<string, unknown>[];
+  assert.ok(boards.length >= 60, `${boards.length} scoreboard frames`);
+  // the only score frames on this socket belong to another match the page keeps a score strip for
+  assert.deepEqual(new Set((of(events, 'score') as ScoreFrame[]).map((f) => f.listId)), new Set([2400703]), 'never this match: its state comes from the board');
+
+  const snapshots = boards.map((b) => summarizeScoreboard(b)!);
+  assert.ok(snapshots.every(Boolean), 'every frame is a scoreboard');
+  const [t1, t2] = [detail.scorebot!.team1Id!, detail.scorebot!.team2Id!];
+  const dbIds = (s: (typeof snapshots)[number]): string => [...s.teams.ct.players, ...s.teams.t.players].map((p) => p.dbId).sort().join(',');
+  assert.equal(dbIds(snapshots[0]), [...boards[0].CT as { dbId: number }[], ...boards[0].TERRORIST as { dbId: number }[]].map((p) => p.dbId).sort().join(','));
+  boards.forEach((wire, i) => {
+    const s = snapshots[i];
+    assert.deepEqual(s.teams.ct.players, (wire.CT as Record<string, unknown>[]).map(asWirePlayer), `frame ${i}: CT side`);
+    assert.deepEqual(s.teams.t.players, (wire.TERRORIST as Record<string, unknown>[]).map(asWirePlayer), `frame ${i}: T side`);
+    assert.equal(s.mapName, detail.scorebot!.liveMap, 'the map the page declares live');
+    assert.deepEqual([s.teams.ct.id, s.teams.t.id].sort(), [t1, t2].sort(), 'the two teams of the page');
+    assert.equal(dbIds(s), dbIds(snapshots[0]), 'the same ten players in every frame, whatever their wire order');
+    assert.deepEqual([s.teams.ct.score, s.teams.t.score], [wire.counterTerroristScore, wire.terroristScore]);
+    assert.equal(s.bombPlanted, false, 'no plant during the capture');
+    assert.equal(s.clockIsBombTimer, false);
+    // the clock: the round (≤ 1:55) while the round runs, nothing while it is frozen or over
+    if (s.roundState === 'started') {
+      assert.ok(s.roundTimeRemainingMS > 0 && s.roundTimeRemainingMS <= 115000, `frame ${i}: ${s.roundTimeRemainingMS}ms on the clock`);
+    } else {
+      assert.equal(s.roundTimeRemainingMS, 0, `frame ${i}: ${s.roundState}`);
+    }
+  });
+  // what the 75 s really held: round 15 running, won by the CT side, then its freeze period
+  const states = [...new Set(snapshots.map((s) => s.roundState))];
+  assert.deepEqual(states, ['started', 'ended', 'freezePeriod']);
+  assert.deepEqual([...new Set(snapshots.map((s) => s.round))], [15]);
+  const scoreAt = (i: number): string => `${snapshots[i].teams.ct.score}:${snapshots[i].teams.t.score}`;
+  assert.deepEqual([...new Set(snapshots.map((_, i) => scoreAt(i)))], ['10:4', '11:4'], 'CT 10 : 4 T, then the round that made it 11 : 4');
+
+  // the last frame: Lunacy (CT) armed, Spirit Academy (T) dead and stripped of their weapons
+  const last = snapshots[snapshots.length - 1];
+  const wireLast = boards[boards.length - 1];
+  assert.deepEqual([last.teams.ct.name, last.teams.t.name, last.startingCtId, last.startingTId], ['Lunacy', 'Spirit Academy', t1, t2], 'Spirit Academy started on the CT side');
+  for (const side of ['ct', 't'] as const) {
+    last.teams[side].players.forEach((p, j) => {
+      const wire = (wireLast[side === 'ct' ? 'CT' : 'TERRORIST'] as Record<string, unknown>[])[j];
+      if (p.alive) {
+        assert.ok(p.primaryWeapon && p.hp > 0 && p.kevlar, `${p.nick}: an alive player has his weapon, health and armour`);
+      } else {
+        assert.deepEqual([p.primaryWeapon, p.hp, p.equipmentValue, p.kevlar, p.helmet], [null, 0, 0, false, false], `${p.nick}: the wire omits a dead player's weapon`);
+      }
+      assert.equal('primaryWeapon' in wire, p.primaryWeapon !== null);
+    });
+  }
+  assert.ok(last.teams.ct.players.some((p) => p.defuseKit), 'a CT carries a defuse kit');
+  assert.ok(new Set(last.teams.ct.players.map((p) => p.primaryWeapon)).size >= 3, 'several weapons on the winning side');
+
+  // the page state from the board alone: two finished maps from the page cards, the live one from the board, by team,
+  // its halves from the board's second-half records. No score frame of this match arrived, so the flag "a frame
+  // contributed" stays false while the phase is live.
+  const state = mergeMatchMaps(detail, null, { scoreboard: last }, NOW);
+  assert.deepEqual([state.phase, state.live, state.currentMap], ['live', false, 3]);
+  assert.deepEqual(
+    state.maps.map((m) => [m.name, m.score1, m.score2, m.status, m.winner]),
+    [
+      ['Dust2', 13, 10, 'finished', 1],
+      ['Mirage', 5, 13, 'finished', 2],
+      ['Ancient', 4, 11, 'live', null],
+    ],
+  );
+  assert.deepEqual([state.seriesScore1, state.seriesScore2], [1, 1]);
+  assert.deepEqual([state.maps[2].halves, state.maps[2].source], ['4:8;0:3', 'live']);
+
+  // the same through a score event that has not caught up (the page card's 4 : 8 is what a late frame would say)
+  const trailing: ScoreFrame = {
+    listId: 2400819,
+    wins: { 7900: 1, 14124: 1 },
+    forcedLive: false,
+    mapScores: {
+      1: { map: 'de_dust2', mapOver: true, scores: { 7900: 13, 14124: 10 }, firstHalf: null, secondHalf: null },
+      2: { map: 'de_mirage', mapOver: true, scores: { 7900: 5, 14124: 13 }, firstHalf: null, secondHalf: null },
+      3: { map: 'de_ancient', mapOver: false, scores: { 7900: 4, 14124: 8 }, firstHalf: null, secondHalf: null },
+    },
+  };
+  const late = mergeMatchMaps(detail, trailing, { scoreboard: last }, NOW).maps[2];
+  assert.deepEqual([late.score1, late.score2, late.halves, late.source], [4, 11, '4:8;0:3', 'live'], 'the board counts further than the frame: its count is shown');
+  // a board that is not ahead changes nothing — nor does one still counting the warmup of a map with no round yet
+  const firstBoard = summarizeScoreboard(of(events, 'scoreboard')[0] as Record<string, unknown>)!;
+  const withScore = (b: typeof firstBoard, ct: number, t: number): typeof firstBoard => ({ ...b, teams: { ...b.teams, ct: { ...b.teams.ct, score: ct }, t: { ...b.teams.t, score: t } } });
+  const behind = mergeMatchMaps(detail, trailing, { scoreboard: withScore(firstBoard, 7, 3) }, NOW).maps[2];
+  assert.deepEqual([behind.score1, behind.score2, behind.source], [4, 8, 'live'], 'fewer rounds than the frame counts: the frame stands');
+  const warmup = mergeMatchMaps(detail, { ...trailing, mapScores: { ...trailing.mapScores, 3: { ...trailing.mapScores[3]!, scores: { 7900: 0, 14124: 0 } } } }, { scoreboard: withScore(firstBoard, 3, 2) }, NOW).maps[2];
+  assert.deepEqual([warmup.score1, warmup.score2, warmup.source], [0, 0, 'live'], 'no round won yet: the warmup score of the board is not a map score');
 });
 
 test('SYNTHETIC: phases without a frame — upcoming, warmup, unknown, static finished', () => {
@@ -472,7 +574,7 @@ test('SYNTHETIC: halves by side → by team, overtime, unstarted half, static fa
   assert.equal(mergeMatchMaps(detail, during(12), {}, NOW).maps[0].halves, '6:6;0:0');
   // overtime: a separate string once points were scored in it
   const overtime = frame({}, {
-    1: { ...liveMap('de_ancient', true, 16, 13, { ctTeamDbId: 9001, ctScore: 7, tTeamDbId: 9002, tScore: 5 }, { ctTeamDbId: 9002, ctScore: 5, tTeamDbId: 9001, tScore: 7 }), overtime: { ctTeamDbId: 9001, ctScore: 4, tTeamDbId: 9002, tScore: 1 } },
+    1: { ...liveMap('de_ancient', true, 16, 13, { ctTeamDbId: 9001, ctScore: 7, tTeamDbId: 9002, tScore: 5 }, { ctTeamDbId: 9002, ctScore: 5, tTeamDbId: 9001, tScore: 7 }), overtime: { ctTeamDbId: 9001, ctScore: 4, tTeamDbId: 9002, tScore: 1 } } as unknown as ScoreFrame['mapScores'][string],
   });
   const withOvertime = mergeMatchMaps(detail, overtime, {}, NOW).maps[0];
   assert.deepEqual([withOvertime.halves, withOvertime.overtime, withOvertime.winner], ['7:5;7:5', '4:1', 1]);

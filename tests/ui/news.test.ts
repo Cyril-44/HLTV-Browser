@@ -572,7 +572,10 @@ test('news 46098: a second batch while the first is in flight supersedes it — 
       { id: 2, urls },
       'the second batch has another id',
     );
-    const restarted = cdn.calls.slice(started.length).map((call) => call.url);
+    // only the calls that are still live: a call of the cancelled first batch
+    // can still be registered in this window (its download had started before
+    // the abort), and it is aborted the moment it is seen
+    const restarted = cdn.calls.slice(started.length).filter((call) => call.signal?.aborted !== true).map((call) => call.url);
     assert.ok(startsWithinPagePriorityGroup(restarted, urls), `the second batch also uses the earliest page positions: ${JSON.stringify(restarted)}`);
     assert.deepEqual(h.replies, [], 'nothing of the first batch was answered while everything was held');
 

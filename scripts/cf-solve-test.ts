@@ -1,7 +1,9 @@
 /**
  * Dev-only: exercise the full engine path against the real site, including the
- * interactive Cloudflare verification popup when the automatic ladder fails.
- * Run: node scripts/run-e2e.cjs scripts/.cf-test.build.cjs
+ * interactive Cloudflare verification window when a load is challenged.
+ * Run it the way scripts/ui-gallery.cjs runs its bundle: esbuild (bundle,
+ * platform node, format cjs, `vscode` and `playwright-core` external) with
+ * tests/helpers/vscode-stub.cjs preloaded, then node on the bundle.
  */
 import { engine } from '../src/hltv/engine';
 

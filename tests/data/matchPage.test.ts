@@ -1,8 +1,8 @@
 /**
- * parseMatchPage on the real match pages captured on 2026-11-29 (six live, one
- * upcoming, one TBD, three finished) — each field is compared with what the
- * page's own DOM says — plus one SYNTHETIC miniature page that pins the
- * selectors on a machine without the captures.
+ * parseMatchPage on the real match pages captured on 2026-11-29/30 (eight
+ * live, one upcoming, one TBD, five finished — among them two BO5) — each
+ * field is compared with what the page's own DOM says — plus one SYNTHETIC
+ * miniature page that pins the selectors on a machine without the captures.
  *
  * The captures are gitignored local files: those tests skip when absent.
  */
@@ -21,11 +21,15 @@ const PAGES = [
   'match-live-2400816',
   'match-live-2400898',
   'match-live-2400878',
+  'match-live3-2400703',
+  'match-live3-2400819',
   'match-upcoming-2400672',
   'match-tbd-2400796',
   'match-done-2400605',
   'match-done-2400604',
   'match-done-bo1-2400601',
+  'match-done-bo5-2398757',
+  'match-done-bo5-2400549',
 ];
 
 const fixture = (name: string): string => resolve(process.cwd(), 'tests', 'fixtures', 'html', `${name}.html`);
@@ -204,7 +208,7 @@ for (const name of PAGES) {
         assert.equal(detail.vetoSimulation.startChance[team - 1], Number(/(\d+(?:\.\d+)?)\s*%/.exec(chance)![1]));
       }
       box.find('.simulated-veto-alt').each((i, alt) => {
-        const alternative = detail.vetoSimulation.alternatives[i];
+        const alternative = detail.vetoSimulation!.alternatives[i];
         assert.equal(alternative.mapsLine, clean($(alt).find('.simulated-veto-maps-line').text()));
         const steps = $(alt).find('.simulated-veto-step');
         assert.equal(alternative.steps.length, steps.length);
@@ -466,6 +470,100 @@ test('REPLAY: a 2-0 BO3 keeps its unplayed third map; a BO1 prints its map score
   assert.deepEqual(b.maps[0], { name: 'Inferno', score1: '13', score2: '8', halves: '(9:3;4:5)', statsUrl: '/stats/matches/mapstatsid/245215/the-mongolz-vs-flyquest' });
   assert.deepEqual(b.headToHead!.map((r) => r.winner), [1, 1, 1]);
   assert.deepEqual(b.headToHeadSummary, { wins1: 3, overtimes: 0, wins2: 0 });
+});
+
+test('REPLAY: BO5 grand finals 3-0 and 2-3 — five maps, the unplayed ones without a score, overtime halves, a stats table per played map', (ctx) => {
+  const swept = capture(ctx, 'match-done-bo5-2398757');
+  const full = capture(ctx, 'match-done-bo5-2400549');
+  if (!swept || !full) {
+    return;
+  }
+  const a = parse('match-done-bo5-2398757', swept.html);
+  assert.deepEqual([a.format, a.stage, a.seriesScore, a.live], ['Best of 5 (LAN)', 'Grand final', '3 : 0', false]);
+  assert.deepEqual(
+    a.maps.map((m) => [m.name, m.score1, m.score2, m.halves]),
+    [
+      ['Cache', '13', '8', '(7:5;6:3)'],
+      ['Inferno', '13', '7', '(9:3;4:4)'],
+      // an overtime map prints its extra halves as a third group
+      ['Dust2', '16', '12', '(7:5;5:7)(4:0)'],
+      // the two maps a 3-0 never reaches stay on the page as cards without a score
+      ['Mirage', '-', '-', ''],
+      ['Nuke', '-', '-', ''],
+    ],
+  );
+  assert.deepEqual(a.maps.map((m) => m.statsUrl === ''), [false, false, false, true, true], 'only the played maps link their stats');
+  assert.deepEqual(
+    a.statMaps.map((m) => [m.id, m.name]),
+    [
+      ['all', 'All maps'],
+      ['241448', 'Cache'],
+      ['241452', 'Inferno'],
+      ['241462', 'Dust2'],
+    ],
+  );
+  for (const tables of Object.values(a.stats)) {
+    assert.equal(tables.length, 6, 'two teams × both/T/CT');
+    assert.ok(tables.every((t) => t.rows.length === 5));
+  }
+  assert.deepEqual(a.vetoes, ['1. Vitality removed Ancient', '2. MOUZ removed Anubis', '3. Vitality picked Cache', '4. MOUZ picked Inferno', '5. Vitality picked Dust2', '6. MOUZ picked Mirage', '7. Nuke was left over']);
+  // wins + wins = maps listed: 28 + 12
+  assert.deepEqual([a.headToHead!.length, a.headToHeadSummary], [40, { wins1: 28, overtimes: 2, wins2: 12 }]);
+  assert.deepEqual([a.scorebot, a.scorebotToken, a.vetoSimulation, a.pickAWinner, a.mapStats], [null, null, undefined, undefined, undefined]);
+
+  const b = parse('match-done-bo5-2400549', full.html);
+  assert.deepEqual([b.seriesScore, b.maps.length, Object.keys(b.stats).length], ['2 : 3', 5, 6], 'all five maps played: five table sets plus "all"');
+  assert.deepEqual(
+    b.maps.map((m) => [m.name, m.score1, m.score2, m.halves]),
+    [
+      ['Dust2', '16', '12', '(6:6;6:6)(4:0)'],
+      ['Anubis', '11', '13', '(7:5;4:8)'],
+      ['Cache', '13', '8', '(8:4;5:4)'],
+      ['Inferno', '6', '13', '(4:8;2:5)'],
+      ['Ancient', '11', '13', '(8:4;3:9)'],
+    ],
+  );
+  assert.ok(b.maps.every((m) => /\/stats\/matches\/mapstatsid\/\d+\//.test(m.statsUrl)), 'every map links its stats');
+  assert.deepEqual(b.headToHead!.map((r) => [r.mapOrFormat, r.score, r.winner]), [['Inferno', '19 - 16', 1]]);
+  assert.deepEqual(b.headToHeadSummary, { wins1: 1, overtimes: 1, wins2: 0 });
+});
+
+test('REPLAY: live BO3s on their first and on their third map — the current map at half-time, the finished maps with their stats', (ctx) => {
+  const first = capture(ctx, 'match-live3-2400703');
+  const third = capture(ctx, 'match-live3-2400819');
+  if (!first || !third) {
+    return;
+  }
+  const a = parse('match-live3-2400703', first.html);
+  assert.deepEqual([a.live, a.seriesScore, a.format, a.stage], [true, '', 'Best of 3 (LAN)', "Group A winners' match"]);
+  assert.deepEqual(
+    a.maps.map((m) => [m.name, m.score1, m.score2, m.halves]),
+    [
+      // half-time of the first map: the second half prints "-:-" until it begins
+      ['Inferno', '6', '6', '(6:6;-:-)'],
+      ['Anubis', '-', '-', ''],
+      ['Ancient', '-', '-', ''],
+    ],
+  );
+  assert.deepEqual([a.statMaps, a.stats], [[], {}], 'nothing is finished yet: no stats table at all');
+  assert.deepEqual([a.scorebot!.id, a.scorebot!.team1Id, a.scorebot!.team2Id, a.scorebot!.liveMap], [2400703, 4991, 12474, 'de_inferno']);
+  assert.equal(Object.keys(a.scorebot!.playerPictures).length, 10);
+  assert.equal(typeof a.scorebotToken, 'string');
+  assert.deepEqual([a.vetoSimulation!.startChance, a.vetoSimulation!.alternatives.length, a.mapStats!.length], [[21, 79], 2, 3]);
+  assert.deepEqual([a.headToHead!.length, a.headToHeadSummary], [7, { wins1: 3, overtimes: 2, wins2: 4 }]);
+
+  const b = parse('match-live3-2400819', third.html);
+  assert.deepEqual(
+    b.maps.map((m) => [m.name, m.score1, m.score2, m.halves, m.statsUrl === '']),
+    [
+      ['Dust2', '13', '10', '(8:4;5:6)', false],
+      ['Mirage', '5', '13', '(4:8;1:5)', false],
+      // the live map is at half-time: no stats link while it runs
+      ['Ancient', '4', '8', '(4:8;-:-)', true],
+    ],
+  );
+  assert.deepEqual(b.statMaps.map((m) => m.name), ['All maps', 'Dust2', 'Mirage']);
+  assert.deepEqual([b.scorebot!.liveMap, b.seriesScore, b.headToHeadSummary], ['de_ancient', '', { wins1: 2, overtimes: 1, wins2: 0 }]);
 });
 
 test('REPLAY: live pages — scoreboard block, token, live map, photos; simulated cards present in the DOM but not in maps', (ctx) => {

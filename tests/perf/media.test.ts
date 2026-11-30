@@ -29,6 +29,7 @@ import {
   loadMediaImage,
   mediaDir,
   setMediaDir,
+  setMediaDiskLookupForTests,
   setMediaFetcherForTests,
 } from '../../src/hltv/media';
 import type { MediaFetcher, MediaResult } from '../../src/hltv/media';
@@ -468,6 +469,72 @@ describe('media: download queue', () => {
       assert.ok(all.every((r) => r.uri), 'every request got its image');
       assert.equal(new Set(all.map((r) => r.uri)).size, 8, 'nine results, eight images: the promoted pair shares one');
     } finally {
+      await openAll();
+    }
+  });
+
+  /** A disk lookup that answers every url at once but one, which waits for letGo(). */
+  function slowLookupFor(slow: string, answer: () => { file: string; mtimeMs: number } | null): { letGo: () => void } {
+    let letGo!: () => void;
+    const gate = new Promise<{ file: string; mtimeMs: number } | null>((resolve) => {
+      letGo = () => resolve(answer());
+    });
+    setMediaDiskLookupForTests((u) => (u === slow ? gate : Promise.resolve(null)));
+    return { letGo };
+  }
+
+  it('a request still reading the disk keeps its place: nothing less urgent starts before it is known', { timeout: 10_000 }, async () => {
+    // Under load the lookups of one page come back out of order (each scans
+    // the cache directory): the first picture of the page may be the last
+    // one whose lookup answers, and must still be the first download.
+    const first = url('first.png');
+    const { letGo } = slowLookupFor(first, () => null);
+    const { net, release, openAll } = gatedNet();
+    setMediaFetcherForTests(net.fetcher);
+    const order = [first, ...[1, 2, 3, 4].map((i) => url(`next-${i}.png`))];
+    const all = order.map((u, i) => loadMediaImage(u, { priority: i }));
+    try {
+      await turns(20);
+      assert.equal(net.started.length, 0, 'the four slots stay free while the most urgent request is still reading the disk');
+      letGo();
+      await waitFor('the first four downloads started', () => net.started.length === 4);
+      assert.deepEqual(net.started, order.slice(0, 4), 'page order, the slow lookup first');
+      for (const u of net.started) {
+        release(u);
+      }
+      await waitFor('the fifth download started', () => net.started.length === 5);
+      assert.equal(net.started[4], order[4]);
+      release(order[4]!);
+      assert.ok((await Promise.all(all)).every((r) => r.uri), 'every request got its image');
+    } finally {
+      setMediaDiskLookupForTests(null);
+      await openAll();
+    }
+  });
+
+  it('a slow lookup that finds the picture on disk answers without a download, and the queue goes on at once', { timeout: 10_000 }, async () => {
+    const cached = url('cached.png');
+    writeFileSync(cacheFile(cached), PNG_BYTES);
+    const { letGo } = slowLookupFor(cached, () => ({ file: cacheFile(cached), mtimeMs: statSync(cacheFile(cached)).mtimeMs }));
+    const { net, release, openAll } = gatedNet();
+    setMediaFetcherForTests(net.fetcher);
+    const order = [cached, ...[1, 2, 3, 4].map((i) => url(`after-${i}.png`))];
+    const all = order.map((u, i) => loadMediaImage(u, { priority: i }));
+    try {
+      await turns(20);
+      assert.equal(net.started.length, 0, 'nothing starts while the most urgent lookup is pending');
+      letGo();
+      assert.deepEqual(await all[0], { uri: cacheFile(cached), fromCache: 'disk', attempts: 0 }, 'the lookup alone answered it');
+      // the queue was waiting for that lookup, not for a download to end: nothing else has to finish for it to move
+      await waitFor('the four downloads started', () => net.started.length === 4);
+      assert.deepEqual(net.started, order.slice(1));
+      for (const u of net.started) {
+        release(u);
+      }
+      assert.ok((await Promise.all(all)).every((r) => r.uri), 'every request got its image');
+      assert.equal(net.started.includes(cached), false, 'a disk hit costs no download');
+    } finally {
+      setMediaDiskLookupForTests(null);
       await openAll();
     }
   });

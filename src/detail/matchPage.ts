@@ -13,7 +13,7 @@ import {
   summarizeScoreboard,
 } from '../hltv/liveState';
 import { LogItem, MatchDetail, ScoreFrame, StatRow, StatsTable } from '../hltv/types';
-import { PanelRegistry, escapeHtml, errorHtml, loadingHtml, panelKey, shellHtml } from './webviewCommon';
+import { PanelRegistry, emptyHtml, escapeHtml, errorHtml, loadingHtml, panelKey, shellHtml } from './webviewCommon';
 import { formatDateTime } from '../util/time';
 import { t, webviewStrings } from '../i18n';
 
@@ -39,6 +39,23 @@ export function openMatchDetail(url: string): void {
     void page.load();
     return panel;
   });
+}
+
+/**
+ * A page HLTV answered without a match — a wrong or a dead link. A match
+ * that is still TBD is not empty: it has its map cards, or a veto block, or
+ * at least the event it belongs to.
+ */
+export function isEmptyMatchPage(d: MatchDetail): boolean {
+  return (
+    !d.team1.name.trim() &&
+    !d.team2.name.trim() &&
+    d.maps.length === 0 &&
+    d.vetoes.length === 0 &&
+    d.lineups.length === 0 &&
+    !d.event.name.trim() &&
+    !d.scorebot
+  );
 }
 
 // ---- presentation rules of the merged state ----
@@ -296,6 +313,14 @@ class MatchDetailPage {
     try {
       const detail = await api.getMatchDetail(this.url);
       if (gen !== this.generation) {
+        return;
+      }
+      if (isEmptyMatchPage(detail)) {
+        // HLTV answered, but not with the match the link names: said so, not drawn as "TBD vs TBD"
+        this.detail = null;
+        this.rendered = false;
+        this.panel.title = t('page.emptyTitle');
+        this.panel.webview.html = shellHtml(t('page.emptyTitle'), emptyHtml(t('page.emptyTitle'), t('match.emptyPage')), csp, this.url);
         return;
       }
       this.detail = detail;
@@ -968,21 +993,41 @@ setInterval(renderClock, 250);
 // dbId (the wire order changes from frame to frame), reordered only when the
 // order really changes, rebuilt only when the player set changes, and a cell
 // is touched only when its value did.
+// Column order is priority order: the weapon and its gear come right after the
+// player, so they stay in view in a narrow panel. The columns flagged 'opt'
+// are dropped there (the table gets the class 'sb-compact'); 'adv' ones only
+// show on request ("details").
 const COLS = [
-  { k: 'name' }, { k: 'hp', h: 'HP' }, { k: 'k', h: 'K' }, { k: 'a', h: 'A' }, { k: 'd', h: 'D' }, { k: 'adr', h: 'ADR' }, { k: 'hs', h: 'HS%' },
-  { k: 'money', h: '$' }, { k: 'weapon' }, { k: 'gear' }, { k: 'eq' }, { k: 'state' },
+  { k: 'name' }, { k: 'weapon' }, { k: 'gear' }, { k: 'k', h: 'K' }, { k: 'a', h: 'A' }, { k: 'd', h: 'D' }, { k: 'adr', h: 'ADR' },
+  { k: 'money', h: '$' }, { k: 'state' }, { k: 'hp', h: 'HP', opt: 1 }, { k: 'hs', h: 'HS%', opt: 1 }, { k: 'eq', opt: 1 },
   { k: 'kast', h: 'KAST', adv: 1 }, { k: 'ek', adv: 1 }, { k: 'ed', adv: 1 }, { k: 'multi', adv: 1 }, { k: 'x', adv: 1 }, { k: 'flash', adv: 1 }, { k: 'trades', adv: 1 },
 ];
 const COL_LABEL = { name: 'playerCol', weapon: 'colWeapon', gear: 'colGear', eq: 'colValue', state: 'stateCol', ek: 'colEntryK', ed: 'colEntryD', multi: 'colMulti', x: 'colOneOnX', flash: 'colFlash', trades: 'colTrades' };
+const COMPACT_BELOW = 640; // px of table host width
 let board = null; // newest scoreboard snapshot
 let sb = null; // { table, blocks: [team1, team2] }
 let showAdv = false;
+let compact = false;
+function colClass(c) { return (c.k === 'name' ? '' : 'num ') + (c.adv ? 'sb-adv' : '') + (c.opt ? ' sb-opt' : ''); }
+// the team header spans the stat columns up to the alive count and the score
+function applyLayout() {
+  if (!sb) return;
+  const visible = COLS.filter(function (c) { return !c.adv && !(compact && c.opt); }).length;
+  for (const b of sb.blocks) b.team.colSpan = Math.max(1, visible - 2);
+}
+function syncLayout(width) {
+  const narrow = width < COMPACT_BELOW;
+  if (sb) sb.table.classList.toggle('sb-compact', narrow);
+  if (narrow === compact) return;
+  compact = narrow;
+  applyLayout();
+}
 function newTeamBlock(table) {
   const tbody = document.createElement('tbody');
-  tbody.innerHTML = '<tr class="team-head"><th colspan="7" class="sb-team"><span class="sb-team-name"></span> <span class="side-badge"></span></th>' +
-    '<th colspan="2" class="num sb-alive"></th><th colspan="3" class="num sb-score"></th></tr>';
+  tbody.innerHTML = '<tr class="team-head"><th colspan="10" class="sb-team"><span class="sb-team-name"></span> <span class="side-badge"></span></th>' +
+    '<th colspan="1" class="num sb-alive"></th><th colspan="1" class="num sb-score"></th></tr>';
   table.appendChild(tbody);
-  return { tbody: tbody, teamName: tbody.querySelector('.sb-team-name'), side: tbody.querySelector('.side-badge'), alive: tbody.querySelector('.sb-alive'),
+  return { tbody: tbody, team: tbody.querySelector('.sb-team'), teamName: tbody.querySelector('.sb-team-name'), side: tbody.querySelector('.side-badge'), alive: tbody.querySelector('.sb-alive'),
     score: tbody.querySelector('.sb-score'), ids: [], rows: new Map() };
 }
 function ensureTable() {
@@ -990,10 +1035,15 @@ function ensureTable() {
   const table = document.createElement('table');
   table.className = 'ptable sb-table' + (showAdv ? ' show-adv' : '');
   table.innerHTML = '<thead><tr>' + COLS.map(function (c) {
-    return '<th class="' + (c.k === 'name' ? '' : 'num ') + (c.adv ? 'sb-adv' : '') + '" data-col="' + c.k + '">' + esc(c.h || STR[COL_LABEL[c.k]]) + '</th>';
+    return '<th class="' + colClass(c) + '" data-col="' + c.k + '">' + esc(c.h || STR[COL_LABEL[c.k]]) + '</th>';
   }).join('') + '</tr></thead>';
   sb = { table: table, blocks: [newTeamBlock(table), newTeamBlock(table)] };
-  byId('playerTable').appendChild(table);
+  const host = byId('playerTable');
+  host.appendChild(table);
+  // the panel may already be narrow when the table is built
+  const width = host.clientWidth;
+  syncLayout(width === undefined || width === null ? Infinity : width);
+  applyLayout();
   show(byId('sbHint'), false);
   return sb;
 }
@@ -1004,7 +1054,7 @@ function newRow(pid) {
   for (const c of COLS) {
     const cell = document.createElement('td');
     cell.dataset.col = c.k;
-    cell.className = c.k === 'name' ? 'sb-player' : 'num' + (c.adv ? ' sb-adv' : '');
+    cell.className = c.k === 'name' ? 'sb-player' : 'num' + (c.adv ? ' sb-adv' : '') + (c.opt ? ' sb-opt' : '');
     tr.appendChild(cell);
   }
   return { tr: tr, cells: tr.children, vals: COLS.map(function () { return null; }), full: null, dead: null };
@@ -1016,19 +1066,21 @@ function playerValues(p) {
   if (p.kevlar) gear.push(STR.gearKev);
   if (p.helmet) gear.push(STR.gearHelm);
   if (p.defuseKit) gear.push(STR.gearKit);
-  return [
-    p.nick || p.name || MISSING,
-    p.alive ? String(p.hp) : MISSING,
-    String(p.kills), String(p.assists), String(p.deaths),
-    p.adr.toFixed(1),
-    p.kills > 0 ? Math.round((p.headshots * 100) / p.kills) + '%' : MISSING,
-    String(p.money),
-    p.primaryWeapon || '',
-    gear.join(' '),
-    String(p.equipmentValue),
-    p.alive ? STR.alive : STR.dead,
-    String(p.kast), String(p.entryKills), String(p.entryDeaths), String(p.multiKillRounds), String(p.oneOnXWins), String(p.flashAssists), String(p.trades),
-  ];
+  // keyed by column: COLS is the one place that decides the order
+  const v = {
+    name: p.nick || p.name || MISSING,
+    weapon: p.primaryWeapon || '',
+    gear: gear.join(' '),
+    k: String(p.kills), a: String(p.assists), d: String(p.deaths),
+    adr: p.adr.toFixed(1),
+    money: String(p.money),
+    state: p.alive ? STR.alive : STR.dead,
+    hp: p.alive ? String(p.hp) : MISSING,
+    hs: p.kills > 0 ? Math.round((p.headshots * 100) / p.kills) + '%' : MISSING,
+    eq: String(p.equipmentValue),
+    kast: String(p.kast), ek: String(p.entryKills), ed: String(p.entryDeaths), multi: String(p.multiKillRounds), x: String(p.oneOnXWins), flash: String(p.flashAssists), trades: String(p.trades),
+  };
+  return COLS.map(function (c) { return v[c.k]; });
 }
 function updateTeam(block, team, fallbackName, isTeam1) {
   const ids = team.players.map(keyOf);
@@ -1094,11 +1146,14 @@ function applyRoundLine(b) {
 }
 
 // ---- round history: one row per TEAM ----
-// The wire keys the history by side; a team is found through the side it
-// started on (startingCtId): its first half is history.ct/t.firstHalf, its
-// second the other side's secondHalf. Overtime keeps the second half's sides
-// (measured on the overtime map of the recording: overtime.ctTeamDbId is the
-// team that was CT in the second half).
+// The wire keys the histories by the side a team is on NOW: ctMatchHistory is
+// the match so far of the team currently on the CT side, every half holding
+// that team's rounds on whichever side it played them (the win types tell:
+// "Terrorists_Win" in a firstHalf is a round won as T). Measured on three real
+// boards: before the switch the two readings agree, after it the old
+// "by the side of that half" reading swapped the first half between the teams.
+// startingCtId only says which side a team started on, for the tooltips;
+// overtime keeps the second half's sides.
 let histSig = '';
 function roundLetter(type) {
   const s = String(type || '').toLowerCase();
@@ -1117,9 +1172,10 @@ function renderHistory(b) {
   const mappable = b.startingCtId !== null;
   // per team: the three arrays it played through, and its side in each
   const forTeam = function (team) {
-    const startedCt = mappable && team.id === b.startingCtId;
     if (!mappable) return null;
-    return startedCt ? [h.ct.firstHalf, h.t.secondHalf, h.t.overtime || [], ['CT', 'T', 'T']] : [h.t.firstHalf, h.ct.secondHalf, h.ct.overtime || [], ['T', 'CT', 'CT']];
+    const startedCt = team.id === b.startingCtId;
+    const own = team.id === ct.id ? h.ct : h.t;
+    return [own.firstHalf, own.secondHalf, own.overtime || [], startedCt ? ['CT', 'T', 'T'] : ['T', 'CT', 'CT']];
   };
   const first = ct.id === DATA.team1.id ? ct : tt.id === DATA.team1.id ? tt : ct;
   const teams = [first, first === ct ? tt : ct];
@@ -1219,6 +1275,10 @@ byId('sbDetails')?.addEventListener('click', function (e) {
   btn.classList.toggle('active', showAdv);
   if (sb) sb.table.classList.toggle('show-adv', showAdv);
 });
+// the panel gets resized (dragged to the side bar, the window narrows): follow
+if (typeof ResizeObserver === 'function' && byId('playerTable')) {
+  new ResizeObserver(function (entries) { syncLayout(entries[0].contentRect.width); }).observe(byId('playerTable'));
+}
 
 // ---- game log: newest on top, zebra by round block ----
 const LOG_CLASS = { kill: 'kill', 'assist-merged': 'kill', suicide: 'suicide', bomb: 'bomb', 'round-start': 'sep', 'round-end': 'sep', 'match-start': 'sep', restart: 'sep', join: 'sys', quit: 'sys' };
@@ -1427,6 +1487,8 @@ const PAGE_CSS = String.raw`
 .sb-table td[data-col="weapon"] { font-weight: 600; }
 .sb-table .sb-adv { display: none; }
 .sb-table.show-adv .sb-adv { display: table-cell; }
+/* a narrow panel: the secondary columns go, the weapon and its gear stay in view */
+.sb-table.sb-compact .sb-opt { display: none; }
 .sb-table tr.team-head > th { height: auto; padding-top: var(--hltv-space-2); padding-bottom: 0; border-top: 1px solid var(--hltv-border); border-bottom: 0; color: var(--hltv-fg); font-size: var(--hltv-font-size-body); }
 .sb-table tbody:first-of-type tr.team-head > th { border-top: 0; }
 .sb-table .sb-team-name { font-weight: 600; }

@@ -41,6 +41,8 @@ const state = {
   newPages: [],
   /** every goto()/reload(): { url, page, context, at } */
   navigations: [],
+  /** every bringToFront(): { page } — a human is asked to look at the window */
+  front: [],
   /** calls the session model must never make */
   forbidden: [],
   /** answers whether a page load of `url` shows the real site; sees the page (its context's launch tells headless from headful) */
@@ -151,6 +153,13 @@ class FakePage extends EventEmitter {
     this.emit('close');
   }
 
+  async bringToFront() {
+    if (this.closed) {
+      throw new Error(CLOSED);
+    }
+    state.front.push(this);
+  }
+
   async setExtraHTTPHeaders() {
     return forbidden('page.setExtraHTTPHeaders');
   }
@@ -166,6 +175,8 @@ class FakeContext extends EventEmitter {
     this.launch = launch;
     this.opened = [new FakePage(this)];
     this.cookiesAdded = [];
+    /** every CDP Browser.* call of this context: { method, params, page } */
+    this.bounds = [];
     this.closed = false;
   }
 
@@ -200,6 +211,19 @@ class FakeContext extends EventEmitter {
 
   browser() {
     return null;
+  }
+
+  /** Window sizing over CDP: accepted and recorded, no real window. */
+  async newCDPSession(page) {
+    this.assertOpen();
+    const context = this;
+    return {
+      send(method, params) {
+        context.bounds.push({ method, params, page });
+        return method === 'Browser.getWindowForTarget' ? { windowId: 1 } : {};
+      },
+      async detach() {},
+    };
   }
 
   async close() {
@@ -257,7 +281,7 @@ const chromium = {
 const api = { chromium };
 
 function reset() {
-  for (const key of ['launches', 'contexts', 'newPages', 'navigations', 'forbidden']) {
+  for (const key of ['launches', 'contexts', 'newPages', 'navigations', 'front', 'forbidden']) {
     state[key] = [];
   }
   state.site = () => true;

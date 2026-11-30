@@ -31,7 +31,7 @@ export interface DisplayMap {
   /** Overtime team1:team2 ("4:1"), undefined when none was played */
   overtime?: string;
   winner: 1 | 2 | null;
-  /** live: the frame supplied this map · static: the page alone */
+  /** live: the live stream supplied this map (score frame, or the board when it counts further) · static: the page alone */
   source: 'static' | 'live';
 }
 
@@ -149,7 +149,9 @@ export interface ScoreboardSnapshot {
   regulationHalfLength: number | null;
   overtimeHalfLength: number | null;
   teams: { ct: TeamLive; t: TeamLive };
-  /** by SIDE, as on the wire: ct = whoever played CT in that half */
+  /** as on the wire, keyed by the side a team is on NOW: ctMatchHistory is the
+   *  match so far of the team currently on the CT side — each half holds that
+   *  team's rounds on whichever side it played them, the win types tell which */
   history: { ct: HalfRounds; t: HalfRounds };
 }
 
@@ -481,6 +483,38 @@ export function mergeMatchMaps(detail: MatchDetail, frame: ScoreFrame | null, hi
       winner: over ? winnerOf(score1, score2) : null,
       source: 'static',
     });
+  }
+
+  // The board is the freshest word on the map it is on: it counts a round the
+  // moment it is won. A score event may be late or missing — the official
+  // page's own socket gets none for the match it shows (only those of other
+  // matches, for its score strip) — so a map that already shows rounds never
+  // shows fewer than the board counts.
+  const board = hints.scoreboard;
+  if (board) {
+    // the board's arrays are keyed by the side a team is on now
+    const sideOf = (teamId: number | null): 'ct' | 't' | null => (teamId !== null && board.teams.ct.id === teamId ? 'ct' : teamId !== null && board.teams.t.id === teamId ? 't' : null);
+    const [s1, s2] = [sideOf(team1Id), sideOf(team2Id)];
+    for (const m of maps) {
+      if (s1 === null || s2 === null || m.status !== 'live' || !sameMap(scoreboardMap, m.name)) {
+        continue;
+      }
+      const shown = (m.score1 ?? 0) + (m.score2 ?? 0);
+      const [b1, b2] = [board.teams[s1].score, board.teams[s2].score];
+      if (shown === 0 || b1 + b2 <= shown) {
+        continue; // nothing played yet (a warmup board counts warmup rounds), or the board is not ahead
+      }
+      m.score1 = b1;
+      m.score2 = b2;
+      m.source = 'live';
+      // halves: what each side won since the switch, straight from the board's second-half records
+      const [r1, r2] = [board.history[s1].secondHalf, board.history[s2].secondHalf];
+      if (r1.length === r2.length && !m.overtime && !board.history[s1].overtime?.length && !board.history[s2].overtime?.length) {
+        const won = (rounds: RoundOutcome[]): number => rounds.filter((r) => r.type && r.type !== 'lost').length;
+        const [h1, h2] = [won(r1), won(r2)];
+        m.halves = `${b1 - h1}:${b2 - h2};${r1.length ? `${h1}:${h2}` : '-:-'}`;
+      }
+    }
   }
 
   // series score: the frame's wins by team id, else counted from the finished maps

@@ -2,6 +2,7 @@ import * as path from 'node:path';
 import * as vscode from 'vscode';
 import { engine } from './hltv/engine';
 import { scorebot } from './hltv/scorebot';
+import * as api from './hltv/api';
 import * as media from './hltv/media';
 import { MatchesView } from './views/matchesView';
 import { ResultsView } from './views/resultsView';
@@ -14,12 +15,19 @@ import { NewsNode } from './views/newsView';
 import { openMatchDetail } from './detail/matchPage';
 import { openEventDetail } from './detail/eventPage';
 import { openNewsDetail } from './detail/newsPage';
+import { registerTestBridge } from './dev/bridge';
 
 const HLTV_ORIGIN = 'https://www.hltv.org';
 
 export function activate(context: vscode.ExtensionContext): void {
-  engine.setStoragePath(context.globalStorageUri.fsPath);
-  media.setMediaDir(path.join(context.globalStorageUri.fsPath, 'media-cache'));
+  // a development host (or a test run) shares the installed extension's
+  // storage: its browser profile and caches get a directory of their own, or
+  // two browsers would sit on one profile
+  const development = context.extensionMode !== vscode.ExtensionMode.Production;
+  const storage = development ? path.join(context.globalStorageUri.fsPath, 'dev') : context.globalStorageUri.fsPath;
+  engine.setStoragePath(storage);
+  media.setMediaDir(path.join(storage, 'media-cache'));
+  api.setCacheDir(path.join(storage, 'css-cache'));
 
   const matchesView = new MatchesView();
   const resultsView = new ResultsView();
@@ -32,6 +40,9 @@ export function activate(context: vscode.ExtensionContext): void {
     'hltv.events': eventsView,
     'hltv.news': newsView,
   };
+  if (development) {
+    registerTestBridge(context, views);
+  }
 
   const registrations = [
     ...Object.entries(views).map(([id, provider]) =>

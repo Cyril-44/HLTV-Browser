@@ -1,3 +1,6 @@
+import { createHash } from 'node:crypto';
+import { promises as fsp } from 'node:fs';
+import * as path from 'node:path';
 import * as cheerio from 'cheerio';
 import { engine } from './engine';
 import { TtlCache } from './cache';
@@ -55,9 +58,10 @@ export function clearAllCaches(): void {
   caches.eventDetail.clear();
   caches.news.clear();
   caches.newsDetail.clear();
-  // the stylesheet is a fetched page like the others: after a refresh it is
-  // read again, whatever the session had cached
+  // the stylesheets are fetched pages like the others: after a refresh they
+  // are read again, whatever the session had cached
   cssCache.clear();
+  sheetCache.clear();
 }
 
 async function html(path: string, expandBrackets = false): Promise<string> {
@@ -145,28 +149,111 @@ export function extractCssUrls(pageHtml: string): string[] {
   return urls;
 }
 
-const cssCache = new TtlCache<string>(Number.POSITIVE_INFINITY);
+export interface SiteStylesheets {
+  /** every sheet that could be read, in cascade order */
+  css: string;
+  /** true only when the page's whole stylesheet set was read */
+  complete: boolean;
+  /** the URLs that could not be read */
+  missing: string[];
+}
+
+/** complete stylesheet sets, one per URL list, for the session */
+const cssCache = new TtlCache<SiteStylesheets>(Number.POSITIVE_INFINITY);
+/**
+ * One successfully read sheet per URL. A sheet that loaded stays here even
+ * when its sibling failed, so a retry refetches only what is missing.
+ */
+const sheetCache = new TtlCache<string>(Number.POSITIVE_INFINITY);
+const cssFlights = new Map<string, Promise<SiteStylesheets>>();
 
 /**
- * Fetch HLTV's stylesheet bundle — serially, one navigation at a time, in
- * cascade order — and cache it for the session. Rejects when not a single
- * sheet could be read: an outage must not be what the cache remembers for the
- * rest of the session, so nothing is stored and the next call tries again.
+ * Where read stylesheets are kept across sessions (the extension's global
+ * storage), or null for memory only. Their URLs carry a version or a content
+ * hash, so a sheet read once is the sheet the page will keep linking to; a
+ * changed sheet comes under a new URL. Two fewer requests per session.
  */
-export function getSiteCss(urls: string[]): Promise<string> {
-  return cssCache.wrap(urls.join('|'), async () => {
+let sheetDiskDir: string | null = null;
+
+export function setCacheDir(dir: string): void {
+  sheetDiskDir = dir;
+}
+
+function sheetFile(url: string): string | null {
+  return sheetDiskDir ? path.join(sheetDiskDir, `${createHash('sha1').update(url).digest('hex')}.css`) : null;
+}
+
+/**
+ * Read the page's stylesheets — serially, one navigation at a time, in
+ * cascade order. Native rendering (brackets, Swiss rounds, the article) needs
+ * the WHOLE set: with the main layout sheet missing and only the icon sheet
+ * present, the page still "has CSS", so a partial result used to be cached
+ * for the rest of the session and the brackets rendered broken, with no way
+ * back to the text view. An incomplete set is therefore reported, never
+ * cached, and the callers fall back to text until a retry completes it.
+ */
+export function getSiteStylesheets(urls: string[]): Promise<SiteStylesheets> {
+  const key = urls.join('|');
+  const cached = cssCache.get(key);
+  if (cached) {
+    return Promise.resolve(cached);
+  }
+  const pending = cssFlights.get(key);
+  if (pending) {
+    return pending;
+  }
+  const flight = (async (): Promise<SiteStylesheets> => {
     const sheets: string[] = [];
-    for (const u of urls.slice(0, 3)) {
-      const css = await engine.getText(u).catch(() => '');
+    const missing: string[] = [];
+    for (const url of urls) {
+      // an empty answer is a sheet that did not load: it must reject here, or
+      // the per-sheet cache would remember '' as a success and never retry it
+      const css = await sheetCache
+        .wrap(url, async () => {
+          const file = sheetFile(url);
+          const stored = file ? await fsp.readFile(file, 'utf8').catch(() => '') : '';
+          if (stored) {
+            return stored;
+          }
+          const text = await engine.getText(url);
+          if (!text) {
+            throw new Error(`stylesheet not loaded: ${url}`);
+          }
+          if (file) {
+            // a failed write only costs the next session one request
+            await fsp.mkdir(sheetDiskDir as string, { recursive: true }).catch(() => undefined);
+            await fsp.writeFile(file, text).catch(() => undefined);
+          }
+          return text;
+        })
+        .catch(() => '');
       if (css) {
         sheets.push(css);
+      } else {
+        missing.push(url);
       }
     }
-    if (!sheets.length) {
-      throw new Error('no stylesheet could be loaded');
+    const result: SiteStylesheets = { css: sheets.join('\n'), complete: urls.length > 0 && missing.length === 0, missing };
+    if (result.complete) {
+      cssCache.set(key, result);
     }
-    return sheets.join('\n');
-  });
+    return result;
+  })().finally(() => cssFlights.delete(key));
+  cssFlights.set(key, flight);
+  return flight;
+}
+
+/** The complete cascade, or an error — for callers that cannot render without it. */
+export async function getSiteCss(urls: string[]): Promise<string> {
+  const sheets = await getSiteStylesheets(urls);
+  if (!sheets.complete) {
+    throw new Error(
+      sheets.css
+        ? `stylesheet not loaded: ${sheets.missing.join(', ')}`
+        : 'no stylesheet could be loaded',
+    );
+  }
+  return sheets.css;
 }
 
 export function getNewsDetail(path: string): Promise<NewsDetail> {

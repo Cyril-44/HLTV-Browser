@@ -336,6 +336,8 @@ tr.total td { font-weight: 600; }
   color: var(--hltv-fg-muted-strong); text-align: center;
 }
 .empty-state svg, .state-icon { flex: none; }
+.empty-state-title { font-weight: 600; }
+.empty-state .meta { white-space: pre-wrap; }
 .error-state {
   display: flex; flex-wrap: wrap; align-items: flex-start; gap: var(--hltv-space-2) var(--hltv-space-3);
   margin: var(--hltv-space-2) 0 0; padding: var(--hltv-card-pad); min-width: 0;
@@ -557,6 +559,120 @@ function vsApi() {
     btn.disabled = true;
     api.postMessage({ type: 'refreshPage' });
   });
+  // ---- layout report, answered only to the extension host ----
+  // Read-only measurements of the page as the real webview renders it: what
+  // the acceptance run (scripts/acceptance) checks a development host with.
+  function slotStates() {
+    var out = {};
+    var slots = document.querySelectorAll('.hltv-native .media-slot');
+    for (var i = 0; i < slots.length; i++) {
+      var s = slots[i].dataset.state || 'none';
+      out[s] = (out[s] || 0) + 1;
+    }
+    return out;
+  }
+  function textOf(sel) {
+    var el = document.querySelector(sel);
+    return el ? (el.textContent || '').replace(/\\s+/g, ' ').trim() : '';
+  }
+  function layoutReport() {
+    var doc = document.documentElement;
+    var limit = window.innerWidth + 1;
+    var offenders = [];
+    var els = doc.querySelectorAll('body *');
+    for (var i = 0; i < els.length && offenders.length < 8; i++) {
+      var el = els[i];
+      var r = el.getBoundingClientRect();
+      // a wide table scrolls inside its own box, so do the kill log and the round strip
+      if (r.width > 0 && r.right > limit && !el.closest('.table-scroll') && !el.closest('.logbox') && !el.closest('#roundHistory')) {
+        offenders.push(el.tagName.toLowerCase() + '.' + String(el.className).split(' ')[0] + ' right=' + Math.round(r.right));
+      }
+    }
+    var style = getComputedStyle(document.body);
+    var imgs = document.images;
+    var remote = 0;
+    var proxied = 0;
+    var broken = 0;
+    for (var j = 0; j < imgs.length; j++) {
+      if (/^https?:/i.test(imgs[j].src)) {
+        // VS Code serves a proxied file from the webview's own origin; anything else is a direct remote load
+        // (inside this template literal a backslash has to be written twice)
+        if (/\\.vscode-(webview|cdn)\\.net\\//i.test(imgs[j].src)) proxied++;
+        else remote++;
+      }
+      if (imgs[j].complete && imgs[j].naturalWidth === 0) broken++;
+    }
+    var buttons = document.querySelectorAll('.toolbar button');
+    var toolbar = [];
+    for (var k = 0; k < buttons.length; k++) toolbar.push(buttons[k].id || buttons[k].textContent.trim());
+    return {
+      title: document.title,
+      heading: textOf('.toolbar-title h1'),
+      loading: !!document.querySelector('.loading-state'),
+      error: textOf('.error-state').slice(0, 240),
+      empty: textOf('.empty-state').slice(0, 240),
+      notice: textOf('.stylesheet-notice, #connNotice').slice(0, 240),
+      width: window.innerWidth,
+      height: window.innerHeight,
+      scrollWidth: doc.scrollWidth,
+      scrollHeight: doc.scrollHeight,
+      offenders: offenders,
+      themeClass: doc.className,
+      darkScheme: window.matchMedia('(prefers-color-scheme: dark)').matches,
+      font: style.fontFamily,
+      fontSize: style.fontSize,
+      fg: style.color,
+      bg: style.backgroundColor,
+      slots: slotStates(),
+      images: { total: imgs.length, remote: remote, proxied: proxied, broken: broken },
+      toolbar: toolbar,
+      liveStatus: textOf('#liveStatus'),
+      textLength: (document.body.innerText || '').length
+    };
+  }
+  function slotsSettled(done) {
+    // the last slot stopped loading (or a quarter of a minute passed): one more frame for the layout
+    var until = Date.now() + 25000;
+    (function poll() {
+      if (Date.now() > until || !document.querySelector('.hltv-native .media-slot[data-state="loading"]')) requestAnimationFrame(done);
+      else setTimeout(poll, 100);
+    })();
+  }
+  window.addEventListener('message', function (ev) {
+    var m = ev.data;
+    if (!m || m.type !== '__layout') return;
+    var finish = function () {
+      var api = vsApi();
+      if (api) api.postMessage({ type: '__layoutReport', id: m.id, report: layoutReport() });
+    };
+    if (m.media === 'on' || m.media === 'off') {
+      var toggles = document.querySelectorAll('#mediaToggle, .media-toggle, #logoToggle');
+      for (var i = 0; i < toggles.length; i++) {
+        if ((m.media === 'on') !== (toggles[i].dataset.on === '1')) toggles[i].click();
+      }
+      slotsSettled(finish);
+    } else if (m.media === 'wait') {
+      slotsSettled(finish);
+    } else {
+      requestAnimationFrame(function () { requestAnimationFrame(finish); });
+    }
+  });
+  // ---- the colour theme, switched in place ----
+  // The HLTV theme class sits on <html> (theme variables, day-only / night-only
+  // pictures) and on every native root a page gave one; the host posts
+  // themeChanged whenever the VS Code colour theme changes (followColorTheme),
+  // so an open page follows instead of keeping the palette it was built with.
+  window.addEventListener('message', function (ev) {
+    var m = ev.data;
+    if (!m || m.type !== 'themeChanged') return;
+    if (m.themeClass !== 'day-theme' && m.themeClass !== 'night-theme') return;
+    var other = m.themeClass === 'day-theme' ? 'night-theme' : 'day-theme';
+    var themed = [document.documentElement].concat(Array.prototype.slice.call(document.querySelectorAll('.day-theme, .night-theme')));
+    for (var i = 0; i < themed.length; i++) {
+      themed[i].classList.remove(other);
+      themed[i].classList.add(m.themeClass);
+    }
+  });
 })();
 </script>
 </body>
@@ -603,6 +719,29 @@ export function errorHtml(title: string, detail: string, opts?: { retry?: boolea
 </div>`;
 }
 
+/** Inline SVG icon: a ring with an "i", drawn from primitives. */
+function infoIcon(): string {
+  return `<svg class="state-icon" viewBox="0 0 16 16" width="18" height="18" aria-hidden="true" focusable="false">
+    <circle cx="8" cy="8" r="6.5" fill="none" stroke="currentColor" stroke-width="1.5"/>
+    <path d="M8 7.2v4" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round"/>
+    <circle cx="8" cy="4.6" r="0.9" fill="currentColor"/>
+  </svg>`;
+}
+
+/**
+ * An empty state: icon, title and a detail line — for a page HLTV answered
+ * without the match / event / article its link names (a wrong or a dead
+ * link), where "TBD vs TBD" or a bare heading would read as content.
+ * Strings are escaped; pass raw text.
+ */
+export function emptyHtml(title: string, detail: string): string {
+  return `<div class="empty-state" role="status">
+  ${infoIcon()}
+  <div class="empty-state-title">${escapeHtml(title)}</div>
+  ${detail ? `<p class="meta">${escapeHtml(detail)}</p>` : ''}
+</div>`;
+}
+
 /**
  * Normalize a detail-page key to the numeric id: HLTV serves the same match /
  * event / news under multiple slugs, and full-URL keys would open duplicate
@@ -621,7 +760,7 @@ export function escapeHtml(text: string): string {
     .replace(/"/g, '&quot;');
 }
 
-/** Panel bookkeeping: one panel per key, reused when re-opened. */
+/** Panel bookkeeping: one panel per key, reused when re-opened. Every panel follows the colour theme. */
 export class PanelRegistry {
   private panels = new Map<string, vscode.WebviewPanel>();
 
@@ -632,11 +771,59 @@ export class PanelRegistry {
     const existing = this.panels.get(key);
     if (existing) {
       existing.reveal();
+      lastPanel = existing;
       return { panel: existing, existed: true };
     }
     const panel = create();
     this.panels.set(key, panel);
-    panel.onDidDispose(() => this.panels.delete(key));
+    openPanels.add(panel);
+    lastPanel = panel;
+    followColorTheme(panel);
+    panel.onDidDispose(() => {
+      this.panels.delete(key);
+      openPanels.delete(panel);
+      if (lastPanel === panel) {
+        lastPanel = null;
+      }
+    });
     return { panel, existed: false };
   }
+}
+
+/** Every detail panel that is open, over the three page kinds (each has its own PanelRegistry). */
+const openPanels = new Set<vscode.WebviewPanel>();
+
+/** The detail panel opened or revealed last, while it is open: where a
+ *  development-time request (the layout report) is sent. */
+let lastPanel: vscode.WebviewPanel | null = null;
+
+export function lastOpenedPanel(): vscode.WebviewPanel | null {
+  return lastPanel;
+}
+
+/** Closes every open detail page; answers how many. A page closed this way
+ *  is built afresh when it is opened again — with the theme of that moment. */
+export function closeAllPanels(): number {
+  const panels = [...openPanels];
+  for (const panel of panels) {
+    panel.dispose();
+  }
+  return panels.length;
+}
+
+/** The HLTV theme class of a VS Code colour theme kind. */
+export function themeClassFor(kind: vscode.ColorThemeKind): 'day-theme' | 'night-theme' {
+  return kind === vscode.ColorThemeKind.Light || kind === vscode.ColorThemeKind.HighContrastLight ? 'day-theme' : 'night-theme';
+}
+
+/**
+ * Tells the page whenever the colour theme changes; the shell's script swaps
+ * the page's theme class in place, so an open page does not stay in the
+ * palette it was built with until it is reopened.
+ */
+function followColorTheme(panel: vscode.WebviewPanel): void {
+  const subscription = vscode.window.onDidChangeActiveColorTheme((theme) => {
+    void Promise.resolve(panel.webview.postMessage({ type: 'themeChanged', themeClass: themeClassFor(theme.kind) })).catch(() => undefined);
+  });
+  panel.onDidDispose(() => subscription.dispose());
 }

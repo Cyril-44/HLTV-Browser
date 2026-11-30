@@ -2,12 +2,15 @@
 src/**
 esbuild.js
 tsconfig.json
+tsconfig.test.json
 **/*.map
 .gitignore
 .agents/**
 docs/**
 scripts/**
+tests/**
 .playwright-cli/**
+.test-build/**
 # cheerio is bundled into dist by esbuild; playwright-core must stay external
 # (it spawns browsers at runtime), so it is the only dependency shipped whole.
 node_modules/**

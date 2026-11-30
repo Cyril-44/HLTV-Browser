@@ -2,7 +2,7 @@ import * as vscode from 'vscode';
 import * as api from '../hltv/api';
 import * as media from '../hltv/media';
 import { EventDetail, EventStage, StageMatch } from '../hltv/types';
-import { PanelRegistry, shellHtml, escapeHtml, panelKey } from './webviewCommon';
+import { PanelRegistry, shellHtml, escapeHtml, emptyHtml, errorHtml, loadingHtml, panelKey } from './webviewCommon';
 import { formatDate } from '../util/time';
 import { t, webviewStrings } from '../i18n';
 import { openMatchDetail } from './matchPage';
@@ -24,6 +24,14 @@ export function openEventDetail(url: string): void {
     void page.load();
     return panel;
   });
+}
+
+/**
+ * A page HLTV answered without an event — a wrong or a dead link: no name,
+ * no stage, no team, nothing around it either.
+ */
+export function isEmptyEventPage(d: EventDetail): boolean {
+  return !d.name.trim() && d.stages.length === 0 && d.stageEvents.length === 0 && d.teams.length === 0 && d.relatedEvents.length === 0 && !d.bracketHtml && !d.swissHtml;
 }
 
 class EventDetailPage {
@@ -54,30 +62,63 @@ class EventDetailPage {
 
   public async load(): Promise<void> {
     try {
-      this.panel.webview.html = shellHtml(t('web.loading'), `<h1 class="meta">${t('event.loadingPage')}</h1>`, this.panel.webview.cspSource, this.url);
+      // the same skeleton the match and news pages show, so a page still loading can be told from one that is done
+      this.panel.webview.html = shellHtml(t('web.loading'), loadingHtml(t('event.loadingPage')), this.panel.webview.cspSource, this.url);
       const d = await api.getEventDetail(this.url);
+      if (isEmptyEventPage(d)) {
+        // HLTV answered, but not with the event the link names: said so, not drawn as a page without content
+        this.panel.title = t('page.emptyTitle');
+        this.panel.webview.html = shellHtml(t('page.emptyTitle'), emptyHtml(t('page.emptyTitle'), t('event.emptyPage')), this.panel.webview.cspSource, this.url);
+        return;
+      }
       this.panel.title = d.name;
-      // brackets / swiss render natively with the site's own stylesheet
-      const css = d.bracketHtml || d.swissHtml ? await api.getSiteCss(d.cssUrls).catch(() => '') : '';
-      this.render(d, css);
+      // Brackets / Swiss rounds render natively only with the site's COMPLETE
+      // stylesheet set. A missing layout sheet used to be cached for the rest
+      // of the session while the brackets still went native (rendered broken,
+      // and a Refresh of this page did not retry the sheet). An incomplete
+      // set is now reported, falls back to the text views with a notice, and
+      // a Refresh refetches just the missing sheet.
+      const hasStages = Boolean(d.bracketHtml || d.swissHtml);
+      const styles = hasStages ? await api.getSiteStylesheets(d.cssUrls).catch(() => null) : null;
+      const stylesheetMissing = hasStages && !styles?.complete;
+      this.render(d, stylesheetMissing ? '' : styles?.css ?? '', stylesheetMissing);
     } catch (e) {
-      this.panel.webview.html = shellHtml(t('page.loadFailed'), `<h1>${t('page.loadFailed')}</h1><p class="meta">${escapeHtml(String(e).split('\n')[0])}</p>`, this.panel.webview.cspSource, this.url);
+      // the same failure block as the other pages: an alert, and a Retry that reloads this page
+      this.panel.webview.html = shellHtml(t('page.loadFailed'), errorHtml(t('page.loadFailed'), String(e).split('\n')[0], { retry: true }), this.panel.webview.cspSource, this.url);
     }
   }
 
-  private render(d: EventDetail, hltvCss: string): void {
-    this.panel.webview.html = buildEventHtml(d, hltvCss, this.panel.webview.cspSource, this.url);
+  private render(d: EventDetail, hltvCss: string, stylesheetMissing: boolean): void {
+    this.panel.webview.html = buildEventHtml(d, hltvCss, this.panel.webview.cspSource, this.url, undefined, stylesheetMissing);
   }
 }
 
+/** "Stylesheet missing": the stages below are the text views; Retry reloads the page (and with it the missing sheet). */
+function stylesheetNotice(): string {
+  const refresh = escapeHtml(t('page.refresh'));
+  return `<div class="error-state site-css-notice" role="status">
+  <svg class="state-icon" viewBox="0 0 16 16" width="18" height="18" aria-hidden="true" focusable="false">
+    <rect x="2" y="2.5" width="12" height="11" rx="1.5" fill="none" stroke="currentColor" stroke-width="1.5"/>
+    <path d="M2 6h12M5.5 6v7.5" fill="none" stroke="currentColor" stroke-width="1.5"/>
+  </svg>
+  <div class="error-state-body"><div class="error-state-title">${escapeHtml(t('event.cssUnavailable'))}</div></div>
+  <div class="error-state-actions">
+    <button type="button" class="btn btn-primary" data-action="retry"><span class="btn-icon" aria-hidden="true">⟳</span><span>${refresh}</span></button>
+  </div>
+</div>`;
+}
+
 /** Pure page builder shared by the webview and the offline preview. */
-export function buildEventHtml(d: EventDetail, hltvCss: string, cspSource: string, url: string, forcedTheme?: string): string {
+export function buildEventHtml(d: EventDetail, hltvCss: string, cspSource: string, url: string, forcedTheme?: string, stylesheetMissing = false): string {
     const themeKind = vscode.window.activeColorTheme?.kind;
     const themeClass: 'day-theme' | 'night-theme' =
       themeKind === vscode.ColorThemeKind.Light || themeKind === vscode.ColorThemeKind.HighContrastLight
         ? 'day-theme'
         : 'night-theme';
     const parts: string[] = [];
+    if (stylesheetMissing) {
+      parts.push(stylesheetNotice());
+    }
     parts.push(`<h1>${escapeHtml(d.name)}</h1>`);
     parts.push(
       `<p class="meta">${[
@@ -101,7 +142,9 @@ export function buildEventHtml(d: EventDetail, hltvCss: string, cspSource: strin
     }
 
     const stages = d.stages ?? [];
-    const native = Boolean(hltvCss && (stages.some((stage) => stage.html) || d.bracketHtml || d.swissHtml));
+    // native brackets need the site's WHOLE stylesheet set: a missing layout
+    // sheet must mean the text views, whatever else `hltvCss` holds
+    const native = Boolean(hltvCss && !stylesheetMissing && (stages.some((stage) => stage.html) || d.bracketHtml || d.swissHtml));
     if (stages.length) {
       parts.push(`<style>${STAGE_CSS}</style>`);
       if (d.stageEvents.length) {

@@ -12,7 +12,9 @@ import { engine, ImageFetchResult } from './engine';
  *
  * Every webview shares ONE bounded queue: a page with fifty images cannot
  * monopolise the parked page (scorebot polling runs there too), and a slow or
- * dead URL stalls at most one of the download slots.
+ * dead URL stalls at most one of the download slots. The queue starts the
+ * downloads in priority order from the moment they are made — a request keeps
+ * its place while its disk lookup is still running.
  */
 const MAX_CONCURRENT_DOWNLOADS = 4;
 const DOWNLOAD_TIMEOUT_MS = 12_000;
@@ -80,8 +82,14 @@ interface Waiter {
   onAbort?: () => void;
 }
 
+/** Where a request stands in the queue: lower priority number first, equal priorities in submission order. */
+interface Place {
+  priority: number;
+  seq: number;
+}
+
 /** One download, shared by every caller interested in its url. */
-class Job {
+class Job implements Place {
   public state: 'queued' | 'running' | 'cancelled' = 'queued';
   /** Only ever aborted once nobody waits for the job any more. */
   public readonly controller = new AbortController();
@@ -101,6 +109,7 @@ type Outcome = { ok: true; stored: Stored } | { ok: false; failure: MediaFailure
 
 let cacheDir = path.join(os.tmpdir(), 'hltv-vscode-media');
 let fetcher: MediaFetcher = (url, timeoutMs) => engine.fetchImage(url, timeoutMs);
+let diskLookup: (url: string) => Promise<DiskEntry | null> = findOnDisk;
 let clock: () => number = () => Date.now();
 
 /** url → usable uri, least recently used first. Failures never live here. */
@@ -111,6 +120,9 @@ const failures = new Map<string, { at: number; failure: MediaFailure }>();
 const inFlight = new Map<string, Job>();
 /** Waiting jobs, most urgent first. */
 const queue: Job[] = [];
+/** Requests whose disk lookup is outstanding, most urgent first: one of
+ *  them may still turn out to be the most urgent download of all. */
+const looking: Place[] = [];
 let active = 0;
 let seq = 0;
 let tmpSeq = 0;
@@ -180,45 +192,59 @@ async function load(url: string, opts: MediaLoadOptions): Promise<MediaResult> {
     throw abortReason(signal);
   }
   const priority = opts.priority ?? DEFAULT_PRIORITY;
+  // The place in the queue is taken here, before the first await: the disk
+  // lookups below complete out of order under load, and a request that came
+  // later must not overtake an earlier one just because its lookup came back first.
+  const ticket = ++seq;
+  const place: Place = { priority, seq: ticket };
 
   // Cache hits never wait behind the download queue.
   const hit = recall(url);
-  if (hit) {
-    const disk = hit.file ? await inspect(hit.file) : null;
-    if (!hit.file || (disk && !isStale(disk))) {
-      return { uri: hit.uri, fromCache: 'memory', attempts: 0 };
-    }
-    memory.delete(url); // evicted by another window, or due for revalidation
+  if (hit && !hit.file) {
+    return { uri: hit.uri, fromCache: 'memory', attempts: 0 };
   }
   const pending = inFlight.get(url);
   if (pending) {
     return join(pending, opts, priority);
   }
-  const disk = await findOnDisk(url);
-  if (signal?.aborted) {
-    throw abortReason(signal);
+  insertSorted(looking, place);
+  try {
+    if (hit?.file) {
+      const disk = await inspect(hit.file);
+      if (disk && !isStale(disk)) {
+        return { uri: hit.uri, fromCache: 'memory', attempts: 0 };
+      }
+      memory.delete(url); // evicted by another window, or due for revalidation
+    }
+    const disk = await diskLookup(url);
+    if (signal?.aborted) {
+      throw abortReason(signal);
+    }
+    if (disk && !isStale(disk)) {
+      const entry: Stored = { uri: disk.file, file: disk.file };
+      remember(url, entry);
+      return { uri: entry.uri, fromCache: 'disk', attempts: 0 };
+    }
+    const failure = opts.bypassFailureCache ? undefined : recentFailure(url);
+    if (failure) {
+      // A copy past its revalidation age still beats a broken image.
+      return disk ? { uri: disk.file, fromCache: 'disk', attempts: 0 } : { uri: null, failure, attempts: 0 };
+    }
+    // Another caller may have got here first while this one was reading the disk.
+    const racing = inFlight.get(url);
+    if (racing) {
+      return join(racing, opts, priority);
+    }
+    const job = new Job(url, priority, ticket);
+    job.staleFile = disk?.file ?? null;
+    inFlight.set(url, job);
+    insert(job);
+    pump();
+    return join(job, opts, priority);
+  } finally {
+    removeFrom(looking, place);
+    pump(); // a hit or a remembered failure answers without a job: what waited behind it must not wait for a download to end
   }
-  if (disk && !isStale(disk)) {
-    const entry: Stored = { uri: disk.file, file: disk.file };
-    remember(url, entry);
-    return { uri: entry.uri, fromCache: 'disk', attempts: 0 };
-  }
-  const failure = opts.bypassFailureCache ? undefined : recentFailure(url);
-  if (failure) {
-    // A copy past its revalidation age still beats a broken image.
-    return disk ? { uri: disk.file, fromCache: 'disk', attempts: 0 } : { uri: null, failure, attempts: 0 };
-  }
-  // Another caller may have got here first while this one was reading the disk.
-  const racing = inFlight.get(url);
-  if (racing) {
-    return join(racing, opts, priority);
-  }
-  const job = new Job(url, priority, ++seq);
-  job.staleFile = disk?.file ?? null;
-  inFlight.set(url, job);
-  insert(job);
-  pump();
-  return join(job, opts, priority);
 }
 
 /** Legacy view of loadMediaImage(): the uri alone, null on any failure. */
@@ -231,6 +257,11 @@ export async function getMediaImage(url: string): Promise<string | null> {
 export function setMediaFetcherForTests(next: MediaFetcher, now?: () => number): void {
   fetcher = next;
   clock = now ?? ((): number => Date.now());
+}
+
+/** Test seam: replaces the disk cache lookup; null restores the real one. */
+export function setMediaDiskLookupForTests(next: ((url: string) => Promise<DiskEntry | null>) | null): void {
+  diskLookup = next ?? findOnDisk;
 }
 
 function join(job: Job, opts: MediaLoadOptions, priority: number): Promise<MediaResult> {
@@ -247,7 +278,7 @@ function join(job: Job, opts: MediaLoadOptions, priority: number): Promise<Media
     job.waiters.add(waiter);
     // A more urgent request for a url still waiting in the queue moves it up.
     if (job.state === 'queued' && priority < job.priority) {
-      removeFromQueue(job);
+      removeFrom(queue, job);
       job.priority = priority;
       insert(job);
     }
@@ -269,7 +300,7 @@ function cancel(job: Job): void {
   if (inFlight.get(job.url) === job) {
     inFlight.delete(job.url);
   }
-  removeFromQueue(job);
+  removeFrom(queue, job);
   // A fetcher that honours the signal stops here; the in-page fetch cannot be
   // reached from the host, so a success it delivers later is still cached,
   // and a failure it reports later is ignored.
@@ -290,31 +321,41 @@ function settle(job: Job, result: MediaResult): void {
 }
 
 /** Lower priority number first; submission order within a priority. */
-function insert(job: Job): void {
+function aheadOf(a: Place, b: Place): boolean {
+  return a.priority < b.priority || (a.priority === b.priority && a.seq < b.seq);
+}
+
+/** Keeps `list` sorted, the most urgent first. */
+function insertSorted(list: Place[], item: Place): void {
   let lo = 0;
-  let hi = queue.length;
+  let hi = list.length;
   while (lo < hi) {
     const mid = (lo + hi) >>> 1;
-    const other = queue[mid];
-    if (other.priority < job.priority || (other.priority === job.priority && other.seq < job.seq)) {
+    if (aheadOf(list[mid]!, item)) {
       lo = mid + 1;
     } else {
       hi = mid;
     }
   }
-  queue.splice(lo, 0, job);
+  list.splice(lo, 0, item);
 }
 
-function removeFromQueue(job: Job): void {
-  const i = queue.indexOf(job);
+function insert(job: Job): void {
+  insertSorted(queue, job);
+}
+
+function removeFrom(list: Place[], item: Place): void {
+  const i = list.indexOf(item);
   if (i >= 0) {
-    queue.splice(i, 1);
+    list.splice(i, 1);
   }
 }
 
 /** Starts waiting downloads while a slot is free; the queue is sorted, so its front is the most urgent. */
 function pump(): void {
-  while (active < MAX_CONCURRENT_DOWNLOADS && queue.length > 0) {
+  // A request still reading the disk may be more urgent than anything queued:
+  // nothing less urgent starts before its place is known.
+  while (active < MAX_CONCURRENT_DOWNLOADS && queue.length > 0 && (looking.length === 0 || aheadOf(queue[0], looking[0]))) {
     const job = queue.shift()!;
     active++;
     void run(job)
