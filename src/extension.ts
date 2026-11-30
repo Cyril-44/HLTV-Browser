@@ -1,6 +1,7 @@
 import * as path from 'node:path';
 import * as vscode from 'vscode';
 import { engine } from './hltv/engine';
+import { scorebot } from './hltv/scorebot';
 import * as media from './hltv/media';
 import { MatchesView } from './views/matchesView';
 import { ResultsView } from './views/resultsView';
@@ -67,6 +68,7 @@ export function activate(context: vscode.ExtensionContext): void {
         void vscode.env.openExternal(vscode.Uri.parse(url.startsWith('http') ? url : HLTV_ORIGIN + url));
       }
     }),
+    vscode.commands.registerCommand('hltv.verifyCloudflare', () => void engine.verifyInteractive()),
   ];
 
   for (const r of registrations) {
@@ -76,4 +78,6 @@ export function activate(context: vscode.ExtensionContext): void {
 
 export function deactivate(): void {
   void engine.dispose();
+  // drops every tree view listener at once; the match pages close their own sessions
+  void scorebot.dispose();
 }

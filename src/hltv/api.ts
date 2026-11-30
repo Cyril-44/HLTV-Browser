@@ -12,6 +12,9 @@ import { Match, ResultMatch, EventSummary, EventDetail, MatchDetail, NewsItem, N
 
 const BASE = 'https://www.hltv.org';
 
+/** Rows on one results page: a page this full may be followed by another one. */
+export const RESULTS_PAGE_SIZE = 100;
+
 /**
  * Session snapshot cache: a page is fetched at most once per VSCode session
  * and reused forever — exactly the request pattern of the original extension
@@ -52,6 +55,9 @@ export function clearAllCaches(): void {
   caches.eventDetail.clear();
   caches.news.clear();
   caches.newsDetail.clear();
+  // the stylesheet is a fetched page like the others: after a refresh it is
+  // read again, whatever the session had cached
+  cssCache.clear();
 }
 
 async function html(path: string, expandBrackets = false): Promise<string> {
@@ -98,14 +104,18 @@ export function getEventMatches(eventId: number): Promise<Match[]> {
     parseMatchesPage(await html(`/events/${eventId}/matches`)));
 }
 
-/** Past results of one event (/results?event=<id> filters correctly). */
-export function getEventResults(eventId: number): Promise<ResultMatch[]> {
+/**
+ * Past results of one event (/results?event=<id> filters correctly), 100 by
+ * offset like the global list; every (event, offset) page is cached on its own.
+ */
+export function getEventResults(eventId: number, offset = 0): Promise<ResultMatch[]> {
   let cache = caches.eventResults.get(eventId);
   if (!cache) {
     cache = snapshotCache<ResultMatch[]>();
     caches.eventResults.set(eventId, cache);
   }
-  return cache.wrap(String(eventId), async () => parseResultsPage(await html(`/results?event=${eventId}`)));
+  return cache.wrap(String(offset), async () =>
+    parseResultsPage(await html(offset ? `/results?event=${eventId}&offset=${offset}` : `/results?event=${eventId}`)));
 }
 
 export function getMatchDetail(path: string): Promise<MatchDetail> {
@@ -137,7 +147,12 @@ export function extractCssUrls(pageHtml: string): string[] {
 
 const cssCache = new TtlCache<string>(Number.POSITIVE_INFINITY);
 
-/** Fetch and cache HLTV's stylesheet bundle (one fetch per session). */
+/**
+ * Fetch HLTV's stylesheet bundle — serially, one navigation at a time, in
+ * cascade order — and cache it for the session. Rejects when not a single
+ * sheet could be read: an outage must not be what the cache remembers for the
+ * rest of the session, so nothing is stored and the next call tries again.
+ */
 export function getSiteCss(urls: string[]): Promise<string> {
   return cssCache.wrap(urls.join('|'), async () => {
     const sheets: string[] = [];
@@ -146,6 +161,9 @@ export function getSiteCss(urls: string[]): Promise<string> {
       if (css) {
         sheets.push(css);
       }
+    }
+    if (!sheets.length) {
+      throw new Error('no stylesheet could be loaded');
     }
     return sheets.join('\n');
   });

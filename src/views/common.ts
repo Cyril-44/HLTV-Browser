@@ -1,8 +1,9 @@
 import * as vscode from 'vscode';
 import * as api from '../hltv/api';
-import { Match, LiveScore, MatchDetail } from '../hltv/types';
+import { Match, MatchDetail } from '../hltv/types';
 import { scorebot } from '../hltv/scorebot';
-import { formatMatchTime } from '../util/time';
+import { formatMatchTime, formatTime } from '../util/time';
+import { mapScoreText, mergeMatchMaps, MatchDisplayState } from '../hltv/liveState';
 import { t } from '../i18n';
 
 /** A plain key/value row inside an expanded match card. */
@@ -50,47 +51,46 @@ export class LazyMatchDetail {
   }
 }
 
-export function liveScoreOf(match: Match): LiveScore | undefined {
-  if (!match.live) {
-    return undefined;
+/**
+ * The ONE score state of a card: the live frame (if any) merged over whatever
+ * static detail has been loaded so far. Before the detail page arrives the
+ * state is live-only; afterwards live scores still win over the static
+ * snapshot — the card never regresses to stale scores (LIVE-01).
+ */
+export function displayState(match: Match, detail: MatchDetail | null): MatchDisplayState | null {
+  const frame = match.live ? scorebot.getLatestScore(match.id) : null;
+  if (!detail && !frame) {
+    return null;
   }
-  const frame = scorebot.getLatestScore(match.id);
-  if (!frame) {
-    return undefined;
-  }
-  const maps = Object.values(frame.mapScores).map((m) => ({
-    name: (m.map ?? '').replace(/^de_/, ''),
-    ordinal: 0,
-    scores: m.scores as { [teamId: number]: number },
-    over: m.mapOver,
-  }));
-  (Object.keys(frame.mapScores) as string[]).forEach((k, i) => {
-    if (maps[i]) {
-      maps[i].ordinal = Number(k) || i + 1;
-    }
-  });
-  return {
-    current: {},
-    mapsWon: frame.wins as { [teamId: number]: number },
-    maps,
-    updatedAt: Date.now(),
-  };
+  const base: MatchDetail =
+    detail ??
+    ({
+      maps: [],
+      format: match.format,
+      seriesScore: '',
+      live: match.live,
+      team1: match.team1,
+      team2: match.team2,
+      scorebot: null,
+    } as unknown as MatchDetail);
+  return mergeMatchMaps(base, frame ?? null, {}, scorebot.latestUpdateAt(match.id) ?? Date.now());
 }
 
-export function liveScoreText(match: Match): string | null {
-  const score = liveScoreOf(match);
-  if (!score || !match.team1.id || !match.team2.id) {
-    return null;
+/** Row for the live stream's health; empty while data flows normally. */
+function liveStateRow(): CardRow | null {
+  const status = scorebot.connectionStatus();
+  const label = t('card.liveState');
+  switch (status.state) {
+    case 'reconnecting':
+      return new CardRow(label, t('card.liveReconnecting', { n: status.retries }));
+    case 'stale':
+      return new CardRow(label, t('card.liveStale', { time: status.updatedAt ? formatTime(status.updatedAt) : '—' }));
+    case 'connecting':
+    case 'disconnected':
+      return new CardRow(label, t('card.liveConnecting'));
+    default:
+      return null;
   }
-  const currentMap = [...score.maps].sort((a, b) => a.ordinal - b.ordinal).find((m) => !m.over) ?? score.maps[score.maps.length - 1];
-  if (!currentMap) {
-    return null;
-  }
-  const s1 = currentMap.scores[match.team1.id] ?? 0;
-  const s2 = currentMap.scores[match.team2.id] ?? 0;
-  const w1 = score.mapsWon[match.team1.id] ?? 0;
-  const w2 = score.mapsWon[match.team2.id] ?? 0;
-  return `${s1} - ${s2}  (maps ${w1}-${w2}, ${currentMap.name})`;
 }
 
 export class MatchNode extends vscode.TreeItem {
@@ -131,9 +131,15 @@ export class MatchNode extends vscode.TreeItem {
   public children(): CardRow[] {
     this.lazy.ensure();
     const m = this.match;
+    const d = this.lazy.detail;
+    const state = displayState(m, d);
     const rows: CardRow[] = [];
 
-    if (m.live) {
+    // a live frame that decides the series outranks the list snapshot's LIVE flag
+    const finishedByFrame = state?.phase === 'finished';
+    if (finishedByFrame) {
+      rows.push(new CardRow(t('card.status'), t('card.finished')));
+    } else if (m.live) {
       rows.push(new CardRow(t('card.status'), 'LIVE'));
     } else if (m.startTime) {
       rows.push(new CardRow(t('card.time'), formatMatchTime(m.startTime)));
@@ -142,10 +148,21 @@ export class MatchNode extends vscode.TreeItem {
       rows.push(new CardRow(t('card.event'), m.event.name));
     }
     if (m.live) {
-      rows.push(new CardRow(t('card.score'), liveScoreText(m) ?? t('card.waitingData')));
+      const health = liveStateRow();
+      if (health) {
+        rows.push(health);
+      }
+      const current = state?.currentMap != null ? state.maps.find((map) => map.ordinal === state.currentMap) : undefined;
+      rows.push(
+        new CardRow(
+          t('card.score'),
+          state && current
+            ? `${mapScoreText(current)}  (maps ${state.seriesScore1 ?? '—'}-${state.seriesScore2 ?? '—'}, ${current.name})`
+            : t('card.waitingData'),
+        ),
+      );
     }
 
-    const d = this.lazy.detail;
     if (!d) {
       // Detail page not fetched yet: show what the list already gave us.
       if (this.lazy.state === 'loading') {
@@ -159,53 +176,66 @@ export class MatchNode extends vscode.TreeItem {
       if (m.lan) {
         rows.push(new CardRow(t('card.type'), 'LAN'));
       }
-      const live = liveScoreOf(m);
-      if (live && m.team1.id && m.team2.id) {
-        for (const map of [...live.maps].sort((a, b) => a.ordinal - b.ordinal)) {
-          rows.push(
-            new CardRow(
-              `${t('card.map')} ${map.name}${map.over ? '' : t('card.mapOngoing')}`,
-              `${map.scores[m.team1.id!] ?? 0} - ${map.scores[m.team2.id!] ?? 0}`,
-            ),
-          );
-        }
+    } else {
+      // Detail page loaded — the card mirrors the match page content.
+      if (d.format) {
+        rows.push(new CardRow(t('card.format'), d.format));
       }
-      return rows;
+      if (d.stage) {
+        rows.push(new CardRow(t('card.stage'), d.stage));
+      }
     }
 
-    // Detail page loaded — the card mirrors the match page content.
-    if (d.format) {
-      rows.push(new CardRow(t('card.format'), d.format));
+    // map rows come from the same merged state as the score line, live or not
+    for (const map of state?.maps ?? []) {
+      const value =
+        map.status === 'pending'
+          ? t('card.mapNotPlayed')
+          : `${mapScoreText(map)}${map.halves ? ` (${map.halves})` : ''}${map.overtime ? ` (${map.overtime} OT)` : ''}`;
+      rows.push(new CardRow(`${t('card.map')} ${map.name}${map.status === 'live' ? t('card.mapOngoing') : ''}`, value));
     }
-    if (d.stage) {
-      rows.push(new CardRow(t('card.stage'), d.stage));
-    }
-    for (const map of d.maps) {
-      const played = map.score1 !== '-' && map.score2 !== '-';
-      const score = played ? `${map.score1} - ${map.score2}${map.halves ? ` ${map.halves}` : ''}` : t('card.mapNotPlayed');
-      rows.push(new CardRow(`${t('card.map')} ${map.name}`, score));
-    }
-    if (d.vetoes.length) {
-      rows.push(new CardRow('BP', t('card.bpSteps', { n: d.vetoes.length })));
-    }
-    for (const side of d.pastMatches) {
-      const recent = side.matches
-        .slice(0, 5)
-        .map((m) => `${m.won === true ? 'W' : m.won === false ? 'L' : '·'} ${m.score} ${m.opponent}`)
-        .join('，');
-      if (recent) {
-        rows.push(new CardRow(t('card.recent', { team: side.team }), recent));
+
+    if (d) {
+      if (d.vetoes.length) {
+        rows.push(new CardRow('BP', t('card.bpSteps', { n: d.vetoes.length })));
+      }
+      for (const side of d.pastMatches) {
+        const recent = side.matches
+          .slice(0, 5)
+          .map((pm) => `${pm.won === true ? 'W' : pm.won === false ? 'L' : '·'} ${pm.score} ${pm.opponent}`)
+          .join('，');
+        if (recent) {
+          rows.push(new CardRow(t('card.recent', { team: side.team }), recent));
+        }
       }
     }
     return rows;
   }
 }
 
+/** Live first, then by start time, unknown start times last; rows with equal keys keep their list order. */
 export function sortMatches(matches: Match[]): Match[] {
-  return [...matches].sort((a, b) => {
-    if (a.live !== b.live) {
-      return a.live ? -1 : 1;
-    }
-    return (a.startTime ?? 0) - (b.startTime ?? 0);
-  });
+  // the list index is the last key on purpose: the order of equal rows must
+  // not depend on the engine's sort being stable
+  return matches
+    .map((match, index) => ({ match, index }))
+    .sort((a, b) => {
+      if (a.match.live !== b.match.live) {
+        return a.match.live ? -1 : 1;
+      }
+      const ta = a.match.startTime;
+      const tb = b.match.startTime;
+      if (ta == null || tb == null) {
+        // a match without a start time has no place on the timeline: after every dated one
+        if (ta != null) {
+          return -1;
+        }
+        if (tb != null) {
+          return 1;
+        }
+        return a.index - b.index;
+      }
+      return ta - tb || a.index - b.index;
+    })
+    .map((entry) => entry.match);
 }

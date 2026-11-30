@@ -88,6 +88,10 @@
       {
         "command": "hltv.openOnHLTV",
         "title": "%cmd.openOnHLTV%"
+      },
+      {
+        "command": "hltv.verifyCloudflare",
+        "title": "%cmd.verifyCloudflare%"
       }
     ],
     "menus": {
@@ -167,7 +171,9 @@
     "compile": "npm run typecheck && node esbuild.js",
     "watch": "node esbuild.js --watch",
     "package": "npm run typecheck && node esbuild.js --production",
-    "typecheck": "tsc --noEmit"
+    "typecheck": "tsc --noEmit",
+    "test": "node tests/run.cjs",
+    "capture": "node scripts/capture.cjs"
   },
   "devDependencies": {
     "@types/node": "^22.0.0",

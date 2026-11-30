@@ -10,6 +10,9 @@ export function parseMatchesPage(html: string): Match[] {
   // both carry the event; walk the mixed selector in document order.
   let currentEventName = '';
   let currentEventId: number | null = null;
+  // an event's own matches page (/events/<id>/matches) names the event once,
+  // in its header, and leaves it out of every row
+  const hubEventName = $('.event-hub-title').first().text().trim();
   const nodes = $('.event-headline-text, .match-wrapper');
   for (const el of nodes) {
     const $el = $(el);
@@ -33,10 +36,11 @@ export function parseMatchesPage(html: string): Match[] {
     seen.add(id);
 
     const $ownEvent = $el.find('.match-event[data-event-headline]').first();
-    const eventName = $ownEvent.attr('data-event-headline') ?? currentEventName;
+    const eventName = $ownEvent.attr('data-event-headline') || currentEventName || hubEventName;
     const eventHref = $ownEvent.find('a[href*="/events/"]').attr('href') ?? $el.find('a[href*="/events/"]').first().attr('href') ?? '';
     const eventIdMatch = /\/events\/(\d+)/.exec(eventHref);
-    const ownId = $ownEvent.attr('data-event-id');
+    // a row without its `.match-event` still carries the event id itself
+    const ownId = $ownEvent.attr('data-event-id') ?? $el.attr('data-event-id');
     const eventId = ownId ? Number(ownId) : eventIdMatch ? Number(eventIdMatch[1]) : currentEventId;
 
     const metaTexts = $el

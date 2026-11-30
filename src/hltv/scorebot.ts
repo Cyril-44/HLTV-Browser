@@ -3,10 +3,61 @@ import { ScoreFrame, LogItem } from './types';
 
 const SCOREBOT_URL = 'https://scorebot-lb.hltv.org';
 
+/**
+ * A connected socket counts as stale once not a single packet (ping included)
+ * came through for this long: engine.io pings about every 25s, so a longer
+ * silence means the stream is stuck, not merely quiet.
+ */
+const STALE_AFTER_MS = 45000;
+/**
+ * A long-poll only returns when the server has a packet, and between maps the
+ * only packet is the ping (pingInterval after the previous one). The poll is
+ * given pingInterval plus a margin, never under 35s, so a quiet match is not
+ * mistaken for a dead stream.
+ */
+const MIN_POLL_TIMEOUT_MS = 35000;
+const POLL_TIMEOUT_MARGIN_MS = 10000;
+const MIN_BACKOFF_MS = 2000;
+const MAX_BACKOFF_MS = 30000;
+
+export interface ScorebotResponse {
+  status: number;
+  body: string;
+}
+
+/**
+ * One HTTP round trip of the polling transport. Production uses the browser
+ * engine (page-context fetch carries Cloudflare clearance); tests script a
+ * fake server through the same signature.
+ */
+export type ScorebotTransport = (
+  url: string,
+  init?: { method?: string; body?: string },
+  timeoutMs?: number,
+) => Promise<ScorebotResponse>;
+
+export const defaultScorebotTransport: ScorebotTransport = (url, init, timeoutMs) =>
+  engine.contextFetch(url, init, timeoutMs);
+
+export type LiveConnectionState = 'connecting' | 'live' | 'reconnecting' | 'stale' | 'disconnected';
+
+export interface LiveConnectionStatus {
+  state: LiveConnectionState;
+  /** epoch ms of the last poll that carried socket.io events, null before the first one */
+  updatedAt: number | null;
+  /** connection attempts failed in a row since the stream was last live */
+  retries: number;
+}
+
 export interface ScorebotListener {
   onScore?: (frame: ScoreFrame) => void;
   onLog?: (items: LogItem[], reset: boolean) => void;
   onPlayerState?: (state: unknown) => void;
+  /**
+   * Connection changes while subscribed (never called once close()/dispose()
+   * resolved). The switch to "live" comes before the packets that caused it.
+   */
+  onStatus?: (status: LiveConnectionStatus) => void;
 }
 
 interface RawEvent {
@@ -15,8 +66,35 @@ interface RawEvent {
 }
 
 /**
- * Minimal Engine.IO v4 + Socket.IO client speaking the polling transport over
- * the browser engine (page-context fetch carries Cloudflare clearance).
+ * State of one socket loop. Every async continuation re-checks that its
+ * connection is still the current one before touching state or listeners, so
+ * a stopped session stays silent whenever its last request settles. `closed`
+ * is what stop() resolves to wake the loop out of a hung request.
+ */
+interface Connection {
+  sid: string | null;
+  /** pingInterval announced by the handshake, 0 when absent */
+  pingInterval: number;
+  /** the server has been told the id list of this sid */
+  synced: boolean;
+  state: LiveConnectionState;
+  retries: number;
+  /** retries as of the last status sent to the listeners */
+  reportedRetries: number;
+  updatedAt: number | null;
+  staleTimer: ReturnType<typeof setTimeout> | null;
+  closed: Promise<void>;
+  resolveClosed: () => void;
+  /** resolves once the loop has fully unwound */
+  done: Promise<void>;
+  resolveDone: () => void;
+}
+
+/**
+ * Shared packet plumbing for one socket.io polling session: a minimal
+ * Engine.IO v4 + Socket.IO client speaking the polling transport over an
+ * injected transport (in production the browser engine, whose page-context
+ * fetch carries Cloudflare clearance).
  *
  * Wire protocol (observed on hltv.org):
  *   GET  /socket.io/?EIO=4&transport=polling&t=x      -> 0{"sid":...}
@@ -25,67 +103,302 @@ interface RawEvent {
  *   POST body 42["readyForMatch","{\"token\":\"\",\"listId\":\"<id>\"}"]
  *   GET  long-poll -> engine.io packets (\x1e-separated); "2" means ping -> POST "3"
  */
+abstract class PollingSession {
+  /** non-null exactly while a socket loop runs; its identity is the generation token */
+  private conn: Connection | null = null;
+  /** serial write queue: engine.io never has two POSTs in flight on one sid */
+  private posts: Promise<unknown> = Promise.resolve();
 
-/** Shared packet plumbing for one socket.io polling session. */
-class PollingSession {
-  protected sid: string | null = null;
-  protected running = true;
-  protected generation = 0;
+  protected constructor(protected transport: ScorebotTransport) {}
 
-  protected async handshake(): Promise<void> {
-    const r = await engine.contextFetch(`${SCOREBOT_URL}/socket.io/?EIO=4&transport=polling&t=${Date.now()}`, undefined, 15000);
-    if (r.status !== 200 || !r.body.startsWith('0')) {
-      throw new Error(`scorebot handshake failed: ${r.status}`);
-    }
-    this.sid = (JSON.parse(r.body.slice(1)) as { sid: string }).sid;
+  protected isCurrent(c: Connection): boolean {
+    return this.conn === c;
   }
 
-  protected async post(body: string): Promise<void> {
-    if (!this.sid) {
-      throw new Error('scorebot not connected');
+  /** The running connection, null while stopped. */
+  protected get current(): Connection | null {
+    return this.conn;
+  }
+
+  protected start(): void {
+    if (this.conn) {
+      return;
     }
-    const r = await engine.contextFetch(
-      `${SCOREBOT_URL}/socket.io/?EIO=4&transport=polling&t=${Date.now()}&sid=${this.sid}`,
-      { method: 'POST', body },
-      15000,
-    );
-    if (r.status !== 200) {
-      throw new Error(`scorebot post failed: ${r.status}`);
+    const c = newConnection();
+    this.conn = c;
+    void this.loop(c);
+  }
+
+  /**
+   * Drop the current socket without waiting for its requests: the loop wakes
+   * up at once and this resolves once it has unwound, so nothing can reach a
+   * listener after the returned promise settles.
+   */
+  protected async stop(): Promise<void> {
+    const c = this.conn;
+    if (!c) {
+      return;
+    }
+    this.conn = null;
+    this.clearStaleTimer(c);
+    c.resolveClosed();
+    await c.done;
+  }
+
+  protected status(): LiveConnectionStatus {
+    const c = this.conn;
+    return c
+      ? { state: c.state, updatedAt: c.updatedAt, retries: c.retries }
+      : { state: 'disconnected', updatedAt: null, retries: 0 };
+  }
+
+  /** Listener callbacks are consumer code: one that throws must not break the stream for the others. */
+  protected deliver(callback: () => void): void {
+    try {
+      callback();
+    } catch (e) {
+      console.error('[hltv] scorebot listener failed', e);
     }
   }
 
-  /** engine.io pings every ~25s, so a healthy long-poll returns within that window */
-  protected async longPoll(): Promise<string> {
-    if (!this.sid) {
-      throw new Error('scorebot not connected');
+  /** The subscription this socket has to announce after its handshake. */
+  protected abstract subscribe(c: Connection): Promise<void>;
+
+  /** One parsed socket.io event of a current connection. */
+  protected abstract onEvent(name: string, payload: unknown): void;
+
+  protected abstract emitStatus(status: LiveConnectionStatus): void;
+
+  private async loop(c: Connection): Promise<void> {
+    let backoff = MIN_BACKOFF_MS;
+    try {
+      while (this.isCurrent(c)) {
+        try {
+          if (!c.sid) {
+            await this.open(c);
+            if (!this.isCurrent(c)) {
+              return;
+            }
+            this.armStaleTimer(c);
+          }
+          const packets = splitPackets(await this.wait(this.poll(c), c));
+          if (!this.isCurrent(c)) {
+            return;
+          }
+          backoff = MIN_BACKOFF_MS;
+          // "live" is announced before the packets go out, so a listener only
+          // ever receives data while the state is already live
+          this.received(c, packets);
+          for (const packet of packets) {
+            await this.handlePacket(packet, c);
+          }
+        } catch {
+          if (!this.isCurrent(c)) {
+            return;
+          }
+          c.retries++;
+          c.sid = null;
+          c.synced = false;
+          this.clearStaleTimer(c);
+          this.setStatus(c, 'reconnecting');
+          await this.pause(backoff, c);
+          backoff = Math.min(backoff * 2, MAX_BACKOFF_MS);
+        }
+      }
+    } finally {
+      // only an internal error can end the loop while it is still current;
+      // then stop pretending the socket is up
+      this.clearStaleTimer(c);
+      if (this.conn === c) {
+        this.conn = null;
+      }
+      c.resolveDone();
     }
-    const r = await engine.contextFetch(
-      `${SCOREBOT_URL}/socket.io/?EIO=4&transport=polling&t=${Date.now()}&sid=${this.sid}`,
-      undefined,
-      30000,
-    );
-    if (r.status !== 200) {
-      throw new Error(`scorebot poll failed: ${r.status}`);
-    }
-    return r.body;
   }
 
-  protected stop(): void {
-    this.running = false;
-    this.generation++;
-    this.sid = null;
+  /** Handshake, namespace connect, then the class-specific subscription. */
+  private async open(c: Connection): Promise<void> {
+    const hello = await this.wait(this.handshake(c), c);
+    if (!this.isCurrent(c)) {
+      return;
+    }
+    c.sid = hello?.sid ?? null;
+    c.pingInterval = typeof hello?.pingInterval === 'number' ? hello.pingInterval : 0;
+    await this.wait(this.post('40', c), c);
+    if (!this.isCurrent(c)) {
+      return;
+    }
+    await this.wait(this.subscribe(c), c);
+    if (this.isCurrent(c)) {
+      c.synced = true;
+    }
+  }
+
+  /** A poll came back: its data is dated, the stale countdown starts over, and the stream is live again. */
+  private received(c: Connection, packets: string[]): void {
+    if (packets.some((packet) => packet.startsWith('42'))) {
+      c.updatedAt = Date.now();
+    }
+    this.armStaleTimer(c);
+    if (c.state !== 'live') {
+      c.retries = 0;
+      this.setStatus(c, 'live');
+    }
+  }
+
+  private armStaleTimer(c: Connection): void {
+    this.clearStaleTimer(c);
+    // fires 1ms past the limit, so "silent for more than 45s" is strictly true when it does
+    c.staleTimer = setTimeout(() => {
+      c.staleTimer = null;
+      if (this.isCurrent(c)) {
+        this.setStatus(c, 'stale');
+      }
+    }, STALE_AFTER_MS + 1);
+  }
+
+  private clearStaleTimer(c: Connection): void {
+    if (c.staleTimer !== null) {
+      clearTimeout(c.staleTimer);
+      c.staleTimer = null;
+    }
+  }
+
+  private setStatus(c: Connection, state: LiveConnectionState): void {
+    // a rising retry count is news too ("attempt 3…"); a moving updatedAt is not
+    if (c.state === state && c.reportedRetries === c.retries) {
+      return;
+    }
+    c.state = state;
+    c.reportedRetries = c.retries;
+    this.emitStatus({ state, updatedAt: c.updatedAt, retries: c.retries });
+  }
+
+  /** Await a loop step, but give up the moment the socket is stopped so a hung request never delays close(). */
+  private wait<T>(step: Promise<T>, c: Connection): Promise<T> {
+    return Promise.race([step, c.closed.then(() => Promise.reject(new Error('scorebot closed')))]);
+  }
+
+  /** Hold the next attempt back, unless the socket is stopped meanwhile. */
+  private async pause(ms: number, c: Connection): Promise<void> {
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    const sleep = new Promise<void>((resolve) => {
+      timer = setTimeout(resolve, ms);
+    });
+    try {
+      await Promise.race([sleep, c.closed]);
+    } finally {
+      clearTimeout(timer);
+    }
+  }
+
+  private async handshake(c: Connection): Promise<{ sid: string; pingInterval?: number } | undefined> {
+    const body = await this.request(c, `${SCOREBOT_URL}/socket.io/?EIO=4&transport=polling&t=${Date.now()}`, undefined, 15000);
+    if (!body.startsWith('0')) {
+      throw new Error('scorebot handshake failed');
+    }
+    return JSON.parse(body.slice(1)) as { sid: string; pingInterval?: number };
+  }
+
+  /**
+   * Queue a write on the socket. It waits its turn behind earlier writes and
+   * is dropped without a request if the socket died while it waited.
+   */
+  protected post(body: string, c: Connection): Promise<void> {
+    const sid = c.sid;
+    const run = this.posts.then(async () => {
+      if (!sid || !this.isCurrent(c) || c.sid !== sid) {
+        throw new Error('scorebot not connected');
+      }
+      await this.request(c, pollUrl(sid), { method: 'POST', body }, 15000);
+    });
+    this.posts = run.catch(() => undefined);
+    return run;
+  }
+
+  /** engine.io sends a ping after pingInterval without data, so a healthy long-poll returns well within this window */
+  private poll(c: Connection): Promise<string> {
+    if (!c.sid) {
+      return Promise.reject(new Error('scorebot not connected'));
+    }
+    return this.request(c, pollUrl(c.sid), undefined, Math.max(MIN_POLL_TIMEOUT_MS, c.pingInterval + POLL_TIMEOUT_MARGIN_MS));
+  }
+
+  /**
+   * One request on the socket. Any failure invalidates the sid at once, so
+   * writes still queued behind it are dropped and the loop re-handshakes
+   * instead of polling a socket the server has forgotten.
+   */
+  private async request(c: Connection, url: string, init: { method?: string; body?: string } | undefined, timeoutMs: number): Promise<string> {
+    try {
+      const r = await this.transport(url, init, timeoutMs);
+      if (r.status !== 200) {
+        throw new Error(`scorebot request failed: ${r.status}`);
+      }
+      return r.body;
+    } catch (e) {
+      c.sid = null;
+      c.synced = false;
+      throw e;
+    }
+  }
+
+  private async handlePacket(packet: string, c: Connection): Promise<void> {
+    if (!this.isCurrent(c)) {
+      return;
+    }
+    if (packet === '2') {
+      // a failed pong only costs the socket: the batch it belongs to is still delivered
+      await this.wait(this.post('3', c), c).catch(() => undefined);
+      return;
+    }
+    if (!packet.startsWith('42')) {
+      return;
+    }
+    const ev = parseSocketIoEvent(packet);
+    if (ev) {
+      this.onEvent(ev.name, ev.payload);
+    }
   }
 }
 
 /** Scores-only shared client: many match ids, no log stream (tree views). */
-class ScorebotClient extends PollingSession {
-  public static debug = false;
+export class ScorebotClient extends PollingSession {
   private scoreIds = new Set<number>();
   private listeners = new Map<number, Set<ScorebotListener>>();
-  private latestScores = new Map<number, ScoreFrame>();
+  private latestScores = new Map<number, { frame: ScoreFrame; at: number }>();
+  /** a readyForScores post waiting for its task tick */
+  private resubscribeTick: ReturnType<typeof setImmediate> | null = null;
+
+  public constructor(transport: ScorebotTransport) {
+    super(transport);
+  }
+
+  /** Test seam for the singleton: route it away from the engine before anything subscribes. */
+  public setTransport(transport: ScorebotTransport): void {
+    this.transport = transport;
+  }
 
   public getLatestScore(matchId: number): ScoreFrame | undefined {
-    return this.latestScores.get(matchId);
+    return this.latestScores.get(matchId)?.frame;
+  }
+
+  /** When the last score frame of a match arrived, null if none ever did. */
+  public latestUpdateAt(matchId: number): number | null {
+    return this.latestScores.get(matchId)?.at ?? null;
+  }
+
+  public connectionState(): LiveConnectionState {
+    return this.status().state;
+  }
+
+  public connectionStatus(): LiveConnectionStatus {
+    return this.status();
+  }
+
+  /** Ids currently requested from the server. */
+  public subscribedMatchIds(): number[] {
+    return [...this.scoreIds];
   }
 
   public subscribeScores(matchId: number, listener: ScorebotListener): void {
@@ -97,11 +410,11 @@ class ScorebotClient extends PollingSession {
     set.add(listener);
     if (!this.scoreIds.has(matchId)) {
       this.scoreIds.add(matchId);
-      this.resubscribe();
-    }
-    if (!this.running) {
-      this.running = true;
-      void this.loop(this.generation);
+      if (this.current) {
+        this.idsChanged();
+      } else {
+        this.start();
+      }
     }
   }
 
@@ -113,60 +426,75 @@ class ScorebotClient extends PollingSession {
     set.delete(listener);
     if (set.size === 0) {
       this.listeners.delete(matchId);
-      if (this.scoreIds.has(matchId)) {
-        this.scoreIds.delete(matchId);
-        this.resubscribe();
+      if (this.scoreIds.delete(matchId)) {
+        this.idsChanged();
       }
     }
   }
 
-  private resubscribe(): void {
-    if (this.sid) {
-      void this.post(`42["readyForScores","${escapeJson(JSON.stringify({ token: '', listIds: [...this.scoreIds] }))}"]`).catch(() => {
-        this.sid = null;
-      });
+  /** Drop every id this listener holds (a view being disposed). */
+  public unsubscribeAll(listener: ScorebotListener): void {
+    for (const matchId of this.subscribedMatchIds()) {
+      this.unsubscribe(matchId, listener);
     }
   }
 
-  private async loop(gen: number): Promise<void> {
-    let backoff = 2000;
-    while (this.running && gen === this.generation) {
-      try {
-        if (!this.sid) {
-          await this.handshake();
-          await this.post('40');
-          await this.post(`42["readyForScores","${escapeJson(JSON.stringify({ token: '', listIds: [...this.scoreIds] }))}"]`);
-        }
-        const body = await this.longPoll();
-        backoff = 2000;
-        for (const packet of splitPackets(body)) {
-          await this.handlePacket(packet);
-        }
-      } catch {
-        this.sid = null;
-        await sleep(backoff);
-        backoff = Math.min(backoff * 2, 30000);
-      }
-    }
+  /** Release everything (extension deactivation); resolves once no callback can follow. */
+  public dispose(): Promise<void> {
+    this.listeners.clear();
+    this.scoreIds.clear();
+    this.latestScores.clear();
+    return this.stop();
   }
 
-  private async handlePacket(packet: string): Promise<void> {
-    if (packet === '2') {
-      await this.post('3').catch(() => undefined);
+  /**
+   * The id set changed: the socket is dropped when nothing is left, otherwise
+   * the server hears about it once per task tick whatever the number of changes.
+   */
+  private idsChanged(): void {
+    if (this.scoreIds.size === 0) {
+      void this.stop();
       return;
     }
-    if (!packet.startsWith('42')) {
+    const c = this.current;
+    // not synced yet: the handshake in progress announces the full list by itself
+    if (!c || !c.synced || this.resubscribeTick) {
       return;
     }
-    const ev = parseSocketIoEvent(packet);
-    if (ev?.name === 'score') {
-      const frame = ev.payload as ScoreFrame;
-      if (typeof frame?.listId !== 'number') {
-        return;
+    this.resubscribeTick = setImmediate(() => {
+      this.resubscribeTick = null;
+      if (this.isCurrent(c) && c.synced) {
+        void this.post(readyForScores([...this.scoreIds]), c).catch(() => undefined);
       }
-      this.latestScores.set(frame.listId, frame);
-      for (const l of this.listeners.get(frame.listId) ?? []) {
-        l.onScore?.(frame);
+    });
+  }
+
+  protected subscribe(c: Connection): Promise<void> {
+    return this.post(readyForScores([...this.scoreIds]), c);
+  }
+
+  protected onEvent(name: string, payload: unknown): void {
+    if (name !== 'score') {
+      return;
+    }
+    const frame = payload as ScoreFrame;
+    if (typeof frame?.listId !== 'number') {
+      return;
+    }
+    this.latestScores.set(frame.listId, { frame, at: Date.now() });
+    for (const l of this.listeners.get(frame.listId) ?? []) {
+      this.deliver(() => l.onScore?.(frame));
+    }
+  }
+
+  protected emitStatus(status: LiveConnectionStatus): void {
+    const seen = new Set<ScorebotListener>();
+    for (const set of this.listeners.values()) {
+      for (const l of set) {
+        if (!seen.has(l)) {
+          seen.add(l);
+          this.deliver(() => l.onStatus?.(status));
+        }
       }
     }
   }
@@ -178,14 +506,16 @@ class ScorebotClient extends PollingSession {
  * events therefore cannot leak between simultaneously open match pages.
  */
 export class ScorebotMatchSession extends PollingSession {
-  private listener: ScorebotListener;
   private freshSession = false;
   private recentLog: LogItem[] = [];
 
-  public constructor(private matchId: number, listener: ScorebotListener) {
-    super();
-    this.listener = listener;
-    void this.loop(this.generation);
+  public constructor(
+    private matchId: number,
+    private listener: ScorebotListener,
+    transport: ScorebotTransport = defaultScorebotTransport,
+  ) {
+    super(transport);
+    this.start();
   }
 
   /** Backlog received so far (used when the panel needs a re-render). */
@@ -193,79 +523,100 @@ export class ScorebotMatchSession extends PollingSession {
     return this.recentLog;
   }
 
-  public close(): void {
-    this.stop();
+  public connectionState(): LiveConnectionState {
+    return this.status().state;
   }
 
-  private async loop(gen: number): Promise<void> {
-    let backoff = 2000;
-    while (this.running && gen === this.generation) {
-      try {
-        if (!this.sid) {
-          await this.handshake();
-          await this.post('40');
-          const payload = escapeJson(JSON.stringify({ token: '', listIds: [this.matchId] }));
-          await this.post(`42["readyForScores","${payload}"]`);
-          const focus = escapeJson(JSON.stringify({ token: '', listId: String(this.matchId) }));
-          await this.post(`42["readyForMatch","${focus}"]`);
-          this.freshSession = true;
-        }
-        const body = await this.longPoll();
-        let backoffReset = false;
-        for (const packet of splitPackets(body)) {
-          await this.handlePacket(packet);
-          backoffReset = true;
-        }
-        if (backoffReset) {
-          backoff = 2000;
-        }
-      } catch {
-        this.sid = null;
-        await sleep(backoff);
-        backoff = Math.min(backoff * 2, 30000);
-      }
-    }
+  public connectionStatus(): LiveConnectionStatus {
+    return this.status();
   }
 
-  private async handlePacket(packet: string): Promise<void> {
-    if (packet === '2') {
-      await this.post('3').catch(() => undefined);
-      return;
-    }
-    if (!packet.startsWith('42')) {
-      return;
-    }
-    const ev = parseSocketIoEvent(packet);
-    if (!ev) {
-      return;
-    }
-    if (ev.name === 'score') {
-      const frame = ev.payload as ScoreFrame;
+  /** When the last event of this match arrived, null if none ever did. */
+  public latestUpdateAt(): number | null {
+    return this.status().updatedAt;
+  }
+
+  /** Stops the socket; resolves once the loop has unwound, after which no listener callback can follow. */
+  public close(): Promise<void> {
+    return this.stop();
+  }
+
+  protected async subscribe(c: Connection): Promise<void> {
+    await this.post(readyForScores([this.matchId]), c);
+    await this.post(readyForMatch(this.matchId), c);
+    // the next log batch is the backlog replay of a fresh socket, not a live increment
+    this.freshSession = true;
+  }
+
+  protected onEvent(name: string, payload: unknown): void {
+    if (name === 'score') {
+      const frame = payload as ScoreFrame;
       if (typeof frame?.listId === 'number' && frame.listId === this.matchId) {
-        this.listener.onScore?.(frame);
+        this.deliver(() => this.listener.onScore?.(frame));
       }
       return;
     }
-    if (ev.name === 'log') {
-      const payload = typeof ev.payload === 'string' ? safeJsonParse(ev.payload) : ev.payload;
-      const items = (payload as { log?: LogItem[] })?.log;
+    if (name === 'log') {
+      const parsed = typeof payload === 'string' ? safeJsonParse(payload) : payload;
+      const items = (parsed as { log?: LogItem[] })?.log;
       if (!Array.isArray(items)) {
         return;
       }
       const reset = this.freshSession;
       this.freshSession = false;
       this.recentLog = items.slice(-400);
-      this.listener.onLog?.(items, reset);
+      this.deliver(() => this.listener.onLog?.(items, reset));
       return;
     }
     // player-level live state (TERRORIST/CT arrays) — belongs to our match
-    if (ev.payload && typeof ev.payload === 'object') {
-      const p = ev.payload as Record<string, unknown>;
+    if (payload && typeof payload === 'object') {
+      const p = payload as Record<string, unknown>;
       if ('TERRORIST' in p || 'CT' in p || 'ctTeamName' in p) {
-        this.listener.onPlayerState?.(p);
+        this.deliver(() => this.listener.onPlayerState?.(p));
       }
     }
   }
+
+  protected emitStatus(status: LiveConnectionStatus): void {
+    this.deliver(() => this.listener.onStatus?.(status));
+  }
+}
+
+function newConnection(): Connection {
+  let resolveClosed!: () => void;
+  let resolveDone!: () => void;
+  const closed = new Promise<void>((resolve) => {
+    resolveClosed = resolve;
+  });
+  const done = new Promise<void>((resolve) => {
+    resolveDone = resolve;
+  });
+  return {
+    sid: null,
+    pingInterval: 0,
+    synced: false,
+    state: 'connecting',
+    retries: 0,
+    reportedRetries: 0,
+    updatedAt: null,
+    staleTimer: null,
+    closed,
+    resolveClosed,
+    done,
+    resolveDone,
+  };
+}
+
+function pollUrl(sid: string): string {
+  return `${SCOREBOT_URL}/socket.io/?EIO=4&transport=polling&t=${Date.now()}&sid=${sid}`;
+}
+
+function readyForScores(listIds: number[]): string {
+  return `42["readyForScores","${escapeJson(JSON.stringify({ token: '', listIds }))}"]`;
+}
+
+function readyForMatch(listId: number): string {
+  return `42["readyForMatch","${escapeJson(JSON.stringify({ token: '', listId: String(listId) }))}"]`;
 }
 
 function splitPackets(body: string): string[] {
@@ -296,8 +647,4 @@ function escapeJson(text: string): string {
   return text.replace(/\\/g, '\\\\').replace(/"/g, '\\"');
 }
 
-function sleep(ms: number): Promise<void> {
-  return new Promise((resolve) => setTimeout(resolve, ms));
-}
-
-export const scorebot = new ScorebotClient();
+export const scorebot = new ScorebotClient(defaultScorebotTransport);

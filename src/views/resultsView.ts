@@ -13,16 +13,18 @@ export class ResultNode extends vscode.TreeItem {
     super(`${result.team1.name} ${result.score1} - ${result.score2} ${result.team2.name}`, vscode.TreeItemCollapsibleState.Collapsed);
     this.contextValue = 'hltv-match';
     this.lazy = new LazyMatchDetail(result.url, () => onCardRefresh?.(this));
+    // a BO1 names its map ("BO1 · INFERNO") where a BO3 just says "BO3"
+    const format = [result.format.toUpperCase(), result.map?.toUpperCase()].filter(Boolean).join(' · ');
     const bits: string[] = [];
     if (result.startTime) {
       bits.push(formatMatchTime(result.startTime));
     }
     bits.push(result.event.name);
-    if (result.format) {
-      bits.push(result.format.toUpperCase());
+    if (format) {
+      bits.push(format);
     }
     this.description = bits.join(' · ');
-    this.tooltip = `${result.event.name} — ${result.format.toUpperCase()}`;
+    this.tooltip = `${result.event.name} — ${format}`;
     this.iconPath = new vscode.ThemeIcon('check');
   }
 
@@ -65,6 +67,15 @@ export class ResultNode extends vscode.TreeItem {
   }
 }
 
+/** The closing row of a results list that may have another page: clicking it runs `command`. */
+export function loadMoreItem(command: vscode.Command): vscode.TreeItem {
+  const more = new vscode.TreeItem(t('view.loadMore'));
+  more.contextValue = 'hltv-card';
+  more.iconPath = new vscode.ThemeIcon('more');
+  more.command = command;
+  return more;
+}
+
 export class ResultsView implements vscode.TreeDataProvider<ResultNode | vscode.TreeItem> {
   private _onDidChangeTreeData = new vscode.EventEmitter<ResultNode | undefined | void>();
   readonly onDidChangeTreeData = this._onDidChangeTreeData.event;
@@ -90,11 +101,7 @@ export class ResultsView implements vscode.TreeDataProvider<ResultNode | vscode.
     if (!this.hasMore) {
       return this.loaded;
     }
-    const more = new vscode.TreeItem(t('view.loadMore'));
-    more.contextValue = 'hltv-card';
-    more.iconPath = new vscode.ThemeIcon('more');
-    more.command = { command: 'hltv.loadMoreResults', title: '' };
-    return [...this.loaded, more];
+    return [...this.loaded, loadMoreItem({ command: 'hltv.loadMoreResults', title: '' })];
   }
 
   public async loadMore(): Promise<void> {
