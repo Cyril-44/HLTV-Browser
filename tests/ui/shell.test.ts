@@ -21,7 +21,7 @@ import { chromium, type Browser, type Page } from 'playwright-core';
 import { errorHtml, loadingHtml, shellHtml } from '../../src/detail/webviewCommon';
 import { t } from '../../src/i18n';
 
-const CHROME = '/home/cyril/chrome/linux-153.0.8010.47/chrome-linux64/chrome';
+const CHROME = process.env.HLTV_TEST_BROWSER || chromium.executablePath();
 const CSP_SOURCE = 'https://file+.vscode-resource.vscode-cdn.net';
 const PAGE_URL = '/matches/1234567/team-a-vs-team-b';
 const NO_CHROME = !existsSync(CHROME) && `chrome not installed at ${CHROME}`;

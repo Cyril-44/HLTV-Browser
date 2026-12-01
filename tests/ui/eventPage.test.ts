@@ -11,7 +11,7 @@ import { t } from '../../src/i18n';
 
 const ROOT = process.cwd();
 const FIX = (...parts: string[]): string => path.resolve(ROOT, 'tests', 'fixtures', ...parts);
-const CHROME = '/home/cyril/chrome/linux-153.0.8010.47/chrome-linux64/chrome';
+const CHROME = process.env.HLTV_TEST_BROWSER || chromium.executablePath();
 const NO_CHROME = !existsSync(CHROME) && `chrome not installed at ${CHROME}`;
 
 let browser: Browser | null = null;

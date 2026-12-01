@@ -599,9 +599,24 @@ test('api.getSiteCss: with a cache directory a sheet is read from the site once 
     assert.equal(readdirSync(path.join(dir, 'css')).length, 2, 'one file per sheet');
   } finally {
     api.clearAllCaches();
-    api.setCacheDir(null as unknown as string);
+    api.setCacheDir(null);
     rmSync(dir, { recursive: true, force: true });
   }
+});
+
+test('api.getNewsDetail returns the stylesheet URLs parsed from the page in document order', async () => {
+  const url = '/news/1/synthetic';
+  api.clearDetailCache(url);
+  engine.getHtml = async (requested) => {
+    assert.equal(requested, BASE + url);
+    return `<link href='/first.css' rel='stylesheet'>
+      <link rel='stylesheet' href='//resources.hltv.org/second.css'>
+      <link rel='alternate' href='/ignore.css'>
+      <article class='newsitem'><h1>HLTV news</h1></article>`;
+  };
+  const detail = await api.getNewsDetail(url);
+  assert.equal(detail.title, 'HLTV news');
+  assert.deepEqual(detail.cssUrls, [`${BASE}/first.css`, 'https://resources.hltv.org/second.css']);
 });
 
 test('api.getEventResults: /results?event=<id>[&offset=<n>], one cache entry per (event, offset)', { skip: missing('results-event-9304.html', 'results-offset-100.html') }, async () => {

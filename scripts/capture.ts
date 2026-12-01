@@ -1,13 +1,8 @@
 /**
  * Dev-only: capture REAL HLTV pages as regression fixtures — the HTML, a
- * full-page screenshot, DOM stats and the page's own network traffic — with
- * the browser setup that passes Cloudflare on this machine: the Chrome for
- * Testing binary under ~/chrome run like a person runs it (a real profile, a
- * visible window, no automation infobar). The profile must be a COPY of the
- * default one (the original is locked while the user's browser is open):
- *
- *   tar -C ~/.config/google-chrome-for-testing -cf - --exclude='Singleton*' . | tar -C /tmp/hltv-audit/cft-profile -xf -
- *   node scripts/capture.cjs --profile=/tmp/hltv-audit/cft-profile --headful
+ * full-page screenshot, DOM stats and the page's own network traffic.
+ * Use --headful for a visible window, --profile for a dedicated capture profile,
+ * and --browser to specify an installed executable.
  *
  * One long-lived browser serves the whole run; pages load strictly one at a
  * time with a politeness gap after each (default 7 s). Work arrives through a
@@ -30,7 +25,6 @@
  * consecutive challenge failures stop the worker instead of hammering the site.
  */
 import { appendFileSync, existsSync, mkdirSync, readFileSync, statSync, writeFileSync } from 'node:fs';
-import * as os from 'node:os';
 import * as path from 'node:path';
 import { BrowserContext, CDPSession, Page, Request, Response } from 'playwright-core';
 import { chromium } from 'playwright-core';
@@ -52,8 +46,8 @@ const QUEUE = arg('--queue', '/tmp/hltv-audit/capture-queue.jsonl');
 const GAP_MS = Number(arg('--gap', '7000'));
 /** How long a page may sit on the challenge before it counts as blocked: polls of 1.5 s. The checkbox of an interactive challenge shows up only after ~80 s, so a run with a human at the desk passes --polls=120. */
 const REAL_SITE_POLLS = Number(arg('--polls', '40'));
-const BROWSER = arg('--browser', path.join(os.homedir(), 'chrome', 'linux-153.0.8010.47', 'chrome-linux64', 'chrome'));
-/** Persistent profile dir (a copy of ~/.config/google-chrome-for-testing). */
+const BROWSER = arg('--browser', process.env.HLTV_TEST_BROWSER || chromium.executablePath());
+/** Persistent profile directory for the capture browser. */
 const PROFILE = arg('--profile', '');
 const HEADFUL = process.argv.includes('--headful');
 
@@ -671,21 +665,11 @@ async function main(): Promise<void> {
     writeFileSync(QUEUE, '');
   }
   log(`browser: ${BROWSER}`);
-  log(PROFILE ? `profile: ${PROFILE} (${HEADFUL ? 'headful' : 'headless'})` : 'default launch (headless, no profile)');
-  let context: BrowserContext;
-  if (PROFILE) {
-    // The setup that passes Cloudflare on this machine: the Chrome for Testing
-    // binary run like a person runs it — a real (persistent) profile, a visible
-    // window, no automation infobar. The profile must be a COPY of the user's
-    // default one: the original is locked while their browser is open.
-    context = await chromium.launchPersistentContext(PROFILE, {
-      headless: !HEADFUL,
-      executablePath: BROWSER,
-      ignoreDefaultArgs: ['--enable-automation'],
-    });
-  } else {
-    context = await (await chromium.launch({ executablePath: BROWSER })).newContext();
-  }
+  log(`profile: ${PROFILE || 'temporary'} (${HEADFUL ? 'headful' : 'headless'})`);
+  const options = { headless: !HEADFUL, executablePath: BROWSER };
+  const context = PROFILE
+    ? await chromium.launchPersistentContext(PROFILE, options)
+    : await (await chromium.launch(options)).newContext();
   const page = context.pages()[0] ?? (await context.newPage());
   const cdp = await context.newCDPSession(page);
   await cdp.send('Network.enable');

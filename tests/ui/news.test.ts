@@ -43,7 +43,7 @@ import type { NewsDetail } from '../../src/hltv/types';
 // the page strings are asserted in English (the stand-in defaults to zh-cn)
 (vscode.env as { language: string }).language = 'en';
 
-const CHROME = '/home/cyril/chrome/linux-153.0.8010.47/chrome-linux64/chrome';
+const CHROME = process.env.HLTV_TEST_BROWSER || chromium.executablePath();
 const FIXTURES = path.resolve(process.cwd(), 'tests', 'fixtures');
 const SHOTS = '/tmp/hltv-audit/news';
 /** A vscode-cdn.net origin, the shape of the real cspSource. (The literal VS Code uses on web, "file+.vscode-resource…", has a "+" that Chrome rejects as a CSP source.) */

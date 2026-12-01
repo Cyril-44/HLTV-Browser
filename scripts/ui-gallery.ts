@@ -22,7 +22,7 @@ import { chromium, type Browser } from 'playwright-core';
 import { errorHtml, loadingHtml, shellHtml } from '../src/detail/webviewCommon';
 import { t } from '../src/i18n';
 
-const CHROME = '/home/cyril/chrome/linux-153.0.8010.47/chrome-linux64/chrome';
+const CHROME = process.env.HLTV_TEST_BROWSER || chromium.executablePath();
 const OUT = '/tmp/hltv-audit/ui';
 const WIDTHS = [360, 480, 768, 1024, 1440];
 

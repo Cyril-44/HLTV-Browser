@@ -13,6 +13,7 @@ import {
   SwissStandingBox,
   SwissTeamRow,
 } from '../types';
+import { stylesheetUrls } from './stylesheets';
 
 /** A cheerio collection, as the loaders hand them out. */
 type Nodes = ReturnType<cheerio.CheerioAPI>;
@@ -221,12 +222,7 @@ export function parseEventPage(html: string, url: string): EventDetail {
       .map((s) => s.html)
       .join('\n');
 
-  // the stylesheet hrefs are site-relative ("/vendor/font-awesome…") as often
-  // as absolute — they are fetched as URLs, so hand them out absolute
-  const cssUrls = $('link[rel="stylesheet"]')
-    .map((_, l) => absoluteUrl($(l).attr('href')))
-    .get()
-    .filter((h) => /\.css(\?|$)/.test(h));
+  const cssUrls = stylesheetUrls($).filter((url) => /\.css(\?|$)/.test(url));
 
   const relatedEvents: { name: string; url: string }[] = [];
   for (const a of $('.related-event a[href*="/events/"], .related-events a[href*="/events/"]')) {
@@ -972,12 +968,4 @@ function slugOrder(href: string, a: string, b: string): [string, string] {
     return [a, b];
   }
   return sa && sb && link.startsWith(`${sb}-vs-${sa}`) ? [b, a] : [a, b];
-}
-
-function absoluteUrl(href: string | null | undefined): string {
-  const h = text(href);
-  if (!h) {
-    return '';
-  }
-  return /^[a-z]+:\/\//i.test(h) ? h : `${BASE}${h.startsWith('/') ? '' : '/'}${h}`;
 }

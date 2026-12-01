@@ -14,7 +14,7 @@
   "cmd.openOnHLTV": "HLTV: 在 HLTV.org 打开",
   "cmd.verifyCloudflare": "HLTV: 验证 Cloudflare 访问",
   "config.proxyServer": "访问 hltv.org 与 challenges.cloudflare.com 所用的代理，例如 `http://127.0.0.1:7890`。必须与你能正常打开 HLTV 的浏览器走同一网络路径，否则 Cloudflare 验证会无限循环。留空时回退到 `HTTPS_PROXY`/`HTTP_PROXY` 环境变量。",
-  "config.browserPath": "用于抓取 HLTV 页面的 Chromium 系浏览器可执行文件路径（Chrome / Edge / Chromium）。留空自动检测：~/chrome 下的 Chrome for Testing（优先）→ Google Chrome → Microsoft Edge → Playwright 管理的 Chromium。引擎在扩展全局存储目录下保留自己的持久浏览器 profile；页面加载被 Cloudflare 拦截时会打开一次可见窗口完成验证（命令「HLTV: 验证 Cloudflare 访问」）。",
+  "config.browserPath": "Chrome、Edge 或 Chromium 的可执行文件路径。留空时依次尝试已安装的 Google Chrome、Microsoft Edge 和由 Playwright 管理的 Chromium。",
   "config.cfClearance": "IP 被硬标记时的逃生通道：从能正常打开 hltv.org 的日常浏览器复制 `cf_clearance` cookie 值（F12 → 应用 → Cookie）。必须与同一浏览器的 `hltv.userAgent` 配对使用，且该浏览器与本机共用公网 IP。",
   "config.userAgent": "复制 cf_clearance 的那个浏览器的完整 User-Agent（F12 → 控制台 → navigator.userAgent）。UA 匹配时 cookie 才有效。",
   "config.headless": "启动时不显示浏览器窗口。Cloudflare 的验证无法在无头模式下通过，因此第一个被拦截的页面会在可见窗口中打开，请在该窗口里完成验证；之后该窗口保留为工作会话。关闭此项则一开始就带窗口启动（两种方式都需要图形界面）。"

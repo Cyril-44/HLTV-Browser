@@ -5,6 +5,7 @@ import * as fs from 'node:fs';
 import { chromium, BrowserContext, Cookie, Page, Response } from 'playwright-core';
 import { t } from '../i18n';
 import { SingleFlight } from '../util/singleFlight';
+import { browserLaunchChoices, type BrowserLaunchChoice } from './browserLaunchChoices';
 
 // UA confirmed working against HLTV from this environment (Chrome for
 // Testing 153 on WSL, provided by the user); only used if probing fails.
@@ -42,33 +43,15 @@ export const engineTiming = {
 /** Session state, fired by onStatus() together with a short reason. */
 export type EngineStatus = 'launching' | 'ready' | 'navigating' | 'blocked' | 'verifying' | 'error';
 
-export type EngineStatusListener = (status: EngineStatus, reason: string) => void;
+export type VerificationNotice = 'opening' | 'required' | 'no-display';
 
-/** A browser the engine can launch, and the profile directory that browser owns. */
-interface LaunchChoice {
-  /** Stable across calls: the remembered attempt is found again by it. */
-  key: string;
-  label: string;
-  profile: string;
-  executablePath?: string;
-  channel?: string;
-}
+export type EngineStatusListener = (status: EngineStatus, reason: string, notice?: VerificationNotice) => void;
 
 /** The escape-hatch settings (hltv.cfClearance / hltv.userAgent) as read at one point in time. */
 interface ManualClearance {
   userAgent: string;
   token: string;
   cookies: Cookie[];
-}
-
-/**
- * Profile directory per executable: the flavour plus the version when the
- * path carries one (Chrome for Testing's layout does), so two browser
- * versions never share a profile.
- */
-function profileLabel(flavor: string, executablePath: string): string {
-  const version = /(\d+\.\d+\.\d+\.\d+)/.exec(executablePath) ?? /chromium-(\d+)/.exec(executablePath);
-  return version ? `${flavor}-${version[1]}` : flavor;
 }
 
 /**
@@ -104,7 +87,6 @@ export class HltvEngine {
   private disposed = false;
   private storagePath: string | null = null;
   private launchErrorShown = false;
-  private detectedChromeForTesting: string | null | undefined = undefined;
   private lastNavigation = 0;
 
   /** The current browser session, including its window when verifying. */
@@ -116,7 +98,7 @@ export class HltvEngine {
   /** Gates the park loop: concurrent image/scorebot fetches must not each open their own page. */
   private fetchPageFlight = new SingleFlight<Page>();
   /** The attempt that worked last time; later launches go straight to it. */
-  private launchChoice: LaunchChoice | null = null;
+  private launchChoice: BrowserLaunchChoice | null = null;
   /** The genuine UA of that binary, headless token sanitized; null until probed or overridden. */
   private probedUserAgent: string | null = null;
   /** Escape-hatch settings the session context was launched with. */
@@ -126,7 +108,6 @@ export class HltvEngine {
   private waiting: Promise<string | null> | null = null;
   private manualVerification = new SingleFlight<boolean>();
   private verificationStarted = false;
-  private verificationNoticeOpen = false;
   private blockedUrl: string | null = null;
   /** The session runs in a visible window: launched headful, or a human verified in it. */
   private sessionHeadful = false;
@@ -152,6 +133,10 @@ export class HltvEngine {
         this.statusListeners.delete(listener);
       },
     };
+  }
+
+  public get needsVerification(): boolean {
+    return this.blockedUrl !== null;
   }
 
   /**
@@ -342,7 +327,7 @@ export class HltvEngine {
       return this.waiting.then((html) => html !== null);
     }
     if (!this.hasDisplay()) {
-      void vscode.window.showWarningMessage(t('cf.noDisplay'));
+      this.status('error', t('cf.noDisplay'), 'no-display');
       return Promise.resolve(false);
     }
     const verificationStarted = this.verificationStarted;
@@ -421,7 +406,7 @@ export class HltvEngine {
    * locale/timezone overrides, extra HTTP headers or the navigator.webdriver
    * init script — that set is the challenge loop of F5.
    */
-  private launchOptions(choice: LaunchChoice, headless: boolean, userAgent?: string): LaunchOptions {
+  private launchOptions(choice: BrowserLaunchChoice, headless: boolean, userAgent?: string): LaunchOptions {
     const options: LaunchOptions = { headless, ignoreDefaultArgs: ['--enable-automation'] };
     if (choice.channel) {
       options.channel = choice.channel;
@@ -446,15 +431,16 @@ export class HltvEngine {
 
   /**
    * Launches the recipe on the profile of the first browser that works.
-   * The attempt that worked last time goes first, so relaunches go straight
-   * to it; every failure of the ladder is reported when none is left.
+   * The configured browser takes priority. Otherwise, retry the browser that
+   * worked before falling back through the remaining standard channels.
    */
   private async launchContext(headless: boolean): Promise<BrowserContext> {
     this.assertNotDisposed();
     const manual = this.readManualClearance();
-    const known = this.launchChoice;
-    const attempts = this.launchAttempts();
-    const ordered = known ? [known, ...attempts.filter((a) => a.key !== known.key)] : attempts;
+    const configuredPath = vscode.workspace.getConfiguration('hltv').get<string>('browserPath', '');
+    const attempts = browserLaunchChoices(configuredPath, chromium.executablePath());
+    const known = attempts.find((choice) => choice.key === this.launchChoice?.key);
+    const ordered = known && !configuredPath.trim() ? [known, ...attempts.filter((choice) => choice !== known)] : attempts;
     const errors: string[] = [];
     for (const choice of ordered) {
       const profileDir = path.join(this.profileRoot(), choice.profile);
@@ -471,6 +457,7 @@ export class HltvEngine {
           console.log(`[engine] launched ${choice.label} ${headless ? 'headless' : 'headful'} on ${profileDir}`);
         }
         this.launchChoice = choice;
+        this.probedUserAgent = manual.userAgent ? null : userAgent;
         this.appliedManual = manual;
         // The escape-hatch cookie is a setting, not something the profile
         // earned: hand it to every context once, right after the launch.
@@ -498,7 +485,7 @@ export class HltvEngine {
    * valid. The UA is a launch option, hence a short-lived launch of the same
    * recipe on the same profile first — about:blank only, nothing is requested.
    */
-  private async probeUserAgent(choice: LaunchChoice, profileDir: string): Promise<string> {
+  private async probeUserAgent(choice: BrowserLaunchChoice, profileDir: string): Promise<string> {
     if (HltvEngine.debug) {
       console.log(`[engine] probing the UA of ${choice.label} on ${profileDir}`);
     }
@@ -506,11 +493,11 @@ export class HltvEngine {
     try {
       const page = context.pages()[0] ?? (await context.newPage());
       const ua = await page.evaluate(() => navigator.userAgent).catch(() => UA_FALLBACK);
-      this.probedUserAgent = ua.replace(/HeadlessChrome/i, 'Chrome');
+      const userAgent = ua.replace(/HeadlessChrome/i, 'Chrome');
       if (HltvEngine.debug) {
-        console.log(`[engine] UA: ${this.probedUserAgent}`);
+        console.log(`[engine] UA: ${userAgent}`);
       }
-      return this.probedUserAgent;
+      return userAgent;
     } finally {
       await context.close().catch(() => undefined);
     }
@@ -582,14 +569,14 @@ export class HltvEngine {
     const html = await this.waitForRealSite(page, response);
     if (html === null) {
       this.blockedUrl = url;
-      this.status('blocked', url);
       // The escape hatch may have been filled in while the page sat on the
       // challenge: a relaunch applies it, no human needed.
       if (await this.applyManualClearance()) {
         return this.navigate(url, expandBrackets);
       }
-      const openAutomatically = !this.verificationStarted && this.hasDisplay();
-      this.promptVerification(openAutomatically);
+      const hasDisplay = this.hasDisplay();
+      const openAutomatically = hasDisplay && !this.verificationStarted;
+      this.status('blocked', url, hasDisplay ? (openAutomatically ? 'opening' : 'required') : 'no-display');
       if (!openAutomatically) {
         throw new Error(CF_REQUIRED);
       }
@@ -801,6 +788,7 @@ export class HltvEngine {
       console.log(`[engine] verification ${cleared ? 'cleared' : 'NOT cleared'} after ${engineTiming.now() - started} ms: ${url}`);
     }
     if (!cleared) {
+      await page.close().catch(() => undefined);
       this.status('error', CF_REQUIRED);
       return null;
     }
@@ -864,28 +852,6 @@ export class HltvEngine {
   }
 
   /**
-   * One notice can be visible at a time, including across successful passes.
-   */
-  private promptVerification(opened: boolean): void {
-    if (this.verificationNoticeOpen) {
-      return;
-    }
-    this.verificationNoticeOpen = true;
-    const display = this.hasDisplay();
-    const verify = t('cf.verifyNow');
-    const message = display ? t(opened ? 'cf.verifyPrompt' : 'cf.verifyAgain') : t('cf.noDisplay');
-    void Promise.resolve(vscode.window.showWarningMessage(message, ...(display ? [verify] : [])))
-      .then((choice) => {
-        if (choice === verify && this.blockedUrl) {
-          void this.verifyInteractive();
-        }
-      }, () => undefined)
-      .finally(() => {
-        this.verificationNoticeOpen = false;
-      });
-  }
-
-  /**
    * Re-reads the escape hatch. Settings changed since the session context
    * was launched are applied by dropping that context — the UA is a launch
    * option — so the next request relaunches with them; no window is needed.
@@ -929,91 +895,6 @@ export class HltvEngine {
     };
   }
 
-  /** Preference order (F1): the configured binary, Chrome for Testing, Google Chrome, Edge, bundled Chromium. */
-  private launchAttempts(): LaunchChoice[] {
-    const custom = vscode.workspace.getConfiguration('hltv').get<string>('browserPath', '');
-    const attempts: LaunchChoice[] = [];
-    if (custom) {
-      attempts.push({
-        key: `path:${custom}`,
-        label: `configured browser (${custom})`,
-        profile: profileLabel('configured', custom),
-        executablePath: custom,
-      });
-    }
-    const testing = this.detectChromeForTesting();
-    if (testing) {
-      attempts.push({
-        key: `path:${testing}`,
-        label: `Chrome for Testing (${testing})`,
-        profile: profileLabel('chrome-for-testing', testing),
-        executablePath: testing,
-      });
-    }
-    const bundled = chromium.executablePath();
-    attempts.push(
-      { key: 'channel:chrome', label: 'Google Chrome', profile: 'google-chrome', channel: 'chrome' },
-      { key: 'channel:msedge', label: 'Microsoft Edge', profile: 'microsoft-edge', channel: 'msedge' },
-      { key: `bundled:${bundled}`, label: 'Chromium (Playwright-managed)', profile: profileLabel('chromium', bundled) },
-    );
-    return attempts;
-  }
-
-  /**
-   * Find a Chrome for Testing binary installed via `npx @puppeteer/browsers
-   * install chrome@…` — standard cache (~/.cache/puppeteer) or the npx default
-   * cwd layout (~/chrome/linux-<ver>/chrome-linux64/chrome). ~/chrome wins
-   * over the cache (the verified binary lives there, F1), newest within it.
-   */
-  private detectChromeForTesting(): string | null {
-    if (this.detectedChromeForTesting !== undefined) {
-      return this.detectedChromeForTesting;
-    }
-    const home = os.homedir();
-    const roots = [path.join(home, '.cache', 'puppeteer'), path.join(home, 'chrome')];
-    const found: { version: number[]; file: string; root: number }[] = [];
-    roots.forEach((root, rank) => {
-      const level1 = this.safeReaddir(root).map((e) => path.join(root, e));
-      for (const dir of [root, ...level1]) {
-        for (const sub of this.safeReaddir(dir)) {
-          if (!/^chrome-linux/.test(sub)) {
-            continue;
-          }
-          const file = path.join(dir, sub, 'chrome');
-          if (fs.existsSync(file)) {
-            const m = /(\d+)\.(\d+)\.(\d+)\.(\d+)/.exec(file);
-            found.push({
-              version: m ? [Number(m[1]), Number(m[2]), Number(m[3]), Number(m[4])] : [0, 0, 0, 0],
-              file,
-              root: rank,
-            });
-          }
-        }
-      }
-    });
-    found.sort((a, b) => {
-      if (a.root !== b.root) {
-        return b.root - a.root;
-      }
-      for (let i = 0; i < 4; i++) {
-        if (a.version[i] !== b.version[i]) {
-          return b.version[i] - a.version[i];
-        }
-      }
-      return 0;
-    });
-    this.detectedChromeForTesting = found[0]?.file ?? null;
-    return this.detectedChromeForTesting;
-  }
-
-  private safeReaddir(dir: string): string[] {
-    try {
-      return fs.readdirSync(dir);
-    } catch {
-      return [];
-    }
-  }
-
   /**
    * Optional proxy (e.g. "http://127.0.0.1:7890"). Cloudflare's challenge
    * backend must be reachable through the same network path the user's normal
@@ -1047,13 +928,13 @@ export class HltvEngine {
     });
   }
 
-  private status(kind: EngineStatus, reason: string): void {
+  private status(kind: EngineStatus, reason: string, notice?: VerificationNotice): void {
     if (HltvEngine.debug) {
       console.log(`[engine] ${kind}: ${reason}`);
     }
     for (const listener of [...this.statusListeners]) {
       try {
-        listener(kind, reason);
+        listener(kind, reason, notice);
       } catch (e) {
         if (HltvEngine.debug) {
           console.log(`[engine] status listener failed: ${String(e).split('\n')[0]}`);

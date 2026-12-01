@@ -1,6 +1,7 @@
 import * as cheerio from 'cheerio';
 import { CheerioAPI } from 'cheerio';
 import { NewsItem, NewsDetail, NewsComment } from '../types';
+import { stylesheetUrls } from './stylesheets';
 
 export function parseNewsList(html: string): NewsItem[] {
   const $ = cheerio.load(html);
@@ -52,7 +53,7 @@ export function parseNewsArticle(html: string, url: string): NewsDetail {
     date: dateEl.attr('data-unix') ? Number(dateEl.attr('data-unix')) : null,
     intro: article.find('.headertext, .summary-header').first().text().replace(/\s+/g, ' ').trim(),
     bodyHtml: sanitizeNativeBody($, article as unknown as cheerio.Cheerio<never>),
-    cssUrls: [],
+    cssUrls: stylesheetUrls($),
     comments,
   };
 }

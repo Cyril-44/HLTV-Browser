@@ -5,7 +5,7 @@
  * runs it through the REAL formatLogItems, and checks RoundEnd lines survive
  * format + the page-side dedup/trim logic.
  */
-import { formatLogItems, normalizeReplay } from '../src/detail/matchPage';
+import { formatLogItems, normalizeReplay } from '../src/hltv/liveLog';
 import { LogItem } from '../src/hltv/types';
 
 function buildBacklog(): LogItem[] {

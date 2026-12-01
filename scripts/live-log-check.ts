@@ -6,7 +6,7 @@
  * full history, correct newest-on-top order, round-end separators present.
  */
 import { readFileSync } from 'node:fs';
-import { formatLogItems, normalizeReplay } from '../src/detail/matchPage';
+import { formatLogItems, normalizeReplay } from '../src/hltv/liveLog';
 import { LogItem } from '../src/hltv/types';
 
 function main(): void {

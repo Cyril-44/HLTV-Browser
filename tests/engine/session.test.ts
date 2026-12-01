@@ -17,6 +17,7 @@ import * as fake from '../helpers/fake-playwright.cjs';
 import { HltvEngine, engineTiming } from '../../src/hltv/engine';
 import type { EngineStatus } from '../../src/hltv/engine';
 import { t } from '../../src/i18n';
+import { registerBrowserVerification } from '../../src/views/browserVerification';
 
 // the engine's clock and pauses run on the fake clock
 engineTiming.now = () => fake.clock.now;
@@ -74,8 +75,6 @@ interface Sandbox {
   engine: HltvEngine;
   /** the extension global storage the engine was pointed at */
   dir: string;
-  /** an empty HOME: no Chrome for Testing is found unless a test plants one */
-  home: string;
   events: StatusEvent[];
   /** the statuses so far, live */
   statuses: EngineStatus[];
@@ -85,12 +84,12 @@ const settings = (values: Record<string, unknown>): void => {
   (vscode.workspace as unknown as { __configuration: Record<string, unknown> }).__configuration = values;
 };
 
-const realHome = process.env.HOME;
 const realDisplay = process.env.DISPLAY;
 const realWaylandDisplay = process.env.WAYLAND_DISPLAY;
 const realWarning = vscode.window.showWarningMessage;
 const realError = vscode.window.showErrorMessage;
 const roots: string[] = [];
+const subscriptions: vscode.Disposable[] = [];
 /** Every showWarningMessage() call of the current test, as its list of items. */
 const warnings: string[][] = [];
 /** Every showErrorMessage() call of the current test (first item only). */
@@ -118,12 +117,10 @@ function sandbox(): Sandbox {
   settings({});
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'hltv-engine-test-'));
   roots.push(root);
-  const home = path.join(root, 'home');
-  fs.mkdirSync(home);
-  process.env.HOME = home;
   process.env.DISPLAY = ':synthetic';
   const dir = path.join(root, 'storage');
   const engine = new HltvEngine();
+  subscriptions.push(...registerBrowserVerification(engine));
   engine.setStoragePath(dir);
   const events: StatusEvent[] = [];
   const statuses: EngineStatus[] = [];
@@ -131,29 +128,21 @@ function sandbox(): Sandbox {
     statuses.push(status);
     events.push({ status, reason, at: fake.clock.now });
   });
-  return { engine, dir, home, events, statuses };
+  return { engine, dir, events, statuses };
 }
 
 afterEach(() => {
-  process.env.HOME = realHome;
   if (realDisplay === undefined) delete process.env.DISPLAY;
   else process.env.DISPLAY = realDisplay;
   if (realWaylandDisplay === undefined) delete process.env.WAYLAND_DISPLAY;
   else process.env.WAYLAND_DISPLAY = realWaylandDisplay;
   vscode.window.showWarningMessage = realWarning;
   vscode.window.showErrorMessage = realError;
+  for (const subscription of subscriptions.splice(0)) subscription.dispose();
   while (roots.length) {
     fs.rmSync(roots.pop() as string, { recursive: true, force: true });
   }
 });
-
-/** A Chrome for Testing binary in the given layout under HOME (an empty file where detectChromeForTesting() looks). */
-function plant(home: string, root: string, version: string): string {
-  const file = path.join(home, root, `linux-${version}`, 'chrome-linux64', 'chrome');
-  fs.mkdirSync(path.dirname(file), { recursive: true });
-  fs.writeFileSync(file, '');
-  return file;
-}
 
 const turn = (): Promise<void> => new Promise((resolve) => setImmediate(resolve));
 
@@ -278,7 +267,7 @@ test('nothing is launched before the first request; the first getHtml brings up 
   assert.ok(fs.statSync(profile).isDirectory(), 'the profile directory is created on first use');
   assert.equal(session.headless, true);
   assert.equal(session.options.userAgent, ua(153), "the binary's UA, headless token sanitized");
-  assert.equal(session.options.channel, 'chrome', 'no Chrome for Testing under an empty HOME: the system Chrome channel');
+  assert.equal(session.options.channel, 'chrome');
   // the recipe is Playwright's defaults plus the above — none of the old
   // args, headers or overrides (F5/F6)
   assert.deepEqual(Object.keys(session.options).sort(), ['channel', 'headless', 'ignoreDefaultArgs', 'userAgent']);
@@ -295,26 +284,12 @@ test('nothing is launched before the first request; the first getHtml brings up 
   assert.deepEqual(statuses, ['launching', 'ready', 'navigating']);
 });
 
-test('browser preference: configured path → Chrome for Testing (~/chrome before the puppeteer cache) → Google Chrome → Edge → bundled Chromium', async () => {
-  // auto-detect: two Chrome for Testing installs, the newer one in the cache layout
+test('browser preference: configured path → Google Chrome → Edge → Playwright-managed Chromium', async () => {
   let box = sandbox();
-  const verified = plant(box.home, 'chrome', '153.0.8010.47');
-  plant(box.home, path.join('.cache', 'puppeteer', 'chrome'), '154.0.2000.0');
-  await box.engine.getHtml(MATCHES);
-  let session = sessions()[0];
-  assert.equal(session.options.executablePath, verified, '~/chrome wins over a newer binary in the cache: it is the verified one (F1)');
-  assert.equal(session.options.channel, undefined);
-  assert.equal(session.dir, path.join(box.dir, 'browser-profile', 'chrome-for-testing-153.0.8010.47'));
-  assert.equal(session.options.userAgent, ua(153), 'the UA follows the binary actually launched');
-  assert.equal(fake.state.launches.length, 2, 'the first choice worked: nothing else was tried');
-
-  // a configured binary comes first and gets a profile of its own
-  box = sandbox();
-  const configured = '/opt/chrome-for-testing/120.0.6099.109/chrome';
+  const configured = path.resolve('custom browser', '120.0.6099.109', 'chrome');
   settings({ browserPath: configured });
-  plant(box.home, 'chrome', '153.0.8010.47');
   await box.engine.getHtml(MATCHES);
-  session = sessions()[0];
+  const session = sessions()[0];
   assert.equal(fake.state.launches[0].options.executablePath, configured);
   assert.equal(session.dir, path.join(box.dir, 'browser-profile', 'configured-120.0.6099.109'));
   assert.equal(session.options.userAgent, ua(120));
@@ -322,7 +297,7 @@ test('browser preference: configured path → Chrome for Testing (~/chrome befor
 
   // the whole ladder when nothing works, in order
   box = sandbox();
-  const testing = plant(box.home, 'chrome', '153.0.8010.47');
+  settings({ browserPath: configured });
   fake.state.onLaunch = () => {
     throw new Error("Executable doesn't exist");
   };
@@ -331,7 +306,7 @@ test('browser preference: configured path → Chrome for Testing (~/chrome befor
     // the ladder lines follow the headline (which names the browsers too)
     const ladder = e.message.slice(e.message.indexOf('\n'));
     let last = -1;
-    for (const label of [`Chrome for Testing (${testing})`, 'Google Chrome', 'Microsoft Edge', 'Chromium (Playwright-managed)']) {
+    for (const label of [`configured browser (${configured})`, 'Google Chrome', 'Microsoft Edge', 'Chromium (Playwright-managed)']) {
       const at = ladder.indexOf(label);
       assert.ok(at > last, `${label} is reported in ladder order`);
       last = at;
@@ -340,27 +315,31 @@ test('browser preference: configured path → Chrome for Testing (~/chrome befor
   });
   assert.deepEqual(
     fake.state.launches.map((l) => l.options.executablePath ?? l.options.channel ?? 'bundled'),
-    [testing, 'chrome', 'msedge', 'bundled'],
+    [configured, 'chrome', 'msedge', 'bundled'],
   );
   assert.deepEqual(box.statuses, ['launching', 'error']);
   assert.deepEqual(errors, [t('engine.noBrowser')], 'the "no browser" box, once');
 
-  // a choice that stops working is skipped, and the one that worked is remembered
+  // The first successful standard channel is remembered for automatic launches.
   box = sandbox();
-  plant(box.home, 'chrome', '153.0.8010.47');
   fake.state.onLaunch = (launch: Launch) => {
-    if (launch.options.executablePath) {
+    if (launch.options.channel === 'chrome') {
       throw new Error("Executable doesn't exist");
     }
   };
   await box.engine.getHtml(MATCHES);
-  assert.equal(sessions()[0].options.channel, 'chrome');
-  assert.equal(sessions()[0].dir, path.join(box.dir, 'browser-profile', 'google-chrome'));
+  assert.equal(sessions()[0].options.channel, 'msedge');
+  assert.equal(sessions()[0].dir, path.join(box.dir, 'browser-profile', 'microsoft-edge'));
   const before = fake.state.launches.length;
   await liveContexts()[0].close();
   assert.ok((await box.engine.getHtml(MATCHES)).includes(REAL_NAV));
   assert.equal(fake.state.launches.length, before + 1, 'one launch for the relaunch');
-  assert.equal(fake.state.launches.at(-1).options.channel, 'chrome', 'straight to the attempt that worked: no failed attempt, no new UA probe');
+  assert.equal(fake.state.launches.at(-1).options.channel, 'msedge');
+
+  settings({ browserPath: configured });
+  await liveContexts()[0].close();
+  assert.ok((await box.engine.getHtml(MATCHES)).includes(REAL_NAV));
+  assert.equal(fake.state.launches.at(-1).options.executablePath, configured);
 });
 
 test('ten sequential loads share one context and one navigation page, a throttle gap apart', async () => {
@@ -690,6 +669,23 @@ test('the warning carries a "Verify now" button, and clicking it asks for the ve
   assert.deepEqual(warnings, [[t('cf.verifyPrompt'), t('cf.verifyNow')]]);
   user.release();
   assert.equal(await load, CF_REQUIRED);
+});
+
+test('the sidebar can retry after the expired challenge tab has been closed', async () => {
+  const contextValues: boolean[] = [];
+  subscriptions.push(vscode.commands.registerCommand('setContext', (key: string, value: boolean) => {
+    if (key === 'hltv.verificationRequired') contextValues.push(value);
+  }));
+  const { engine } = sandbox();
+  fake.state.site = () => false;
+  assert.equal(await outcome(engine.getHtml(MATCHES)), CF_REQUIRED);
+  assert.equal(fake.state.navigations.at(-1)?.page.isClosed(), true);
+  assert.deepEqual(contextValues, [false, true]);
+
+  fake.state.site = () => true;
+  assert.equal(await vscode.commands.executeCommand('hltv.verifyCloudflare'), true);
+  assert.deepEqual(contextValues, [false, true, false]);
+  assert.ok((await engine.getHtml(RESULTS)).includes(REAL_NAV));
 });
 
 test('contextFetch and fetchImage share one page parked on /rss/news in the session context — no second launch', async () => {

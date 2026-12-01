@@ -16,6 +16,7 @@ import { openMatchDetail } from './detail/matchPage';
 import { openEventDetail } from './detail/eventPage';
 import { openNewsDetail } from './detail/newsPage';
 import { registerTestBridge } from './dev/bridge';
+import { registerBrowserVerification } from './views/browserVerification';
 
 const HLTV_ORIGIN = 'https://www.hltv.org';
 
@@ -45,6 +46,7 @@ export function activate(context: vscode.ExtensionContext): void {
   }
 
   const registrations = [
+    ...registerBrowserVerification(engine),
     ...Object.entries(views).map(([id, provider]) =>
       vscode.window.registerTreeDataProvider(id, provider as vscode.TreeDataProvider<never>),
     ),
@@ -79,7 +81,6 @@ export function activate(context: vscode.ExtensionContext): void {
         void vscode.env.openExternal(vscode.Uri.parse(url.startsWith('http') ? url : HLTV_ORIGIN + url));
       }
     }),
-    vscode.commands.registerCommand('hltv.verifyCloudflare', () => void engine.verifyInteractive()),
   ];
 
   for (const r of registrations) {

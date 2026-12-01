@@ -15,7 +15,7 @@ import { shellHtml } from '../src/detail/webviewCommon';
 import { engine } from '../src/hltv/engine';
 import { formatDateTime } from '../src/util/time';
 
-const CHROME = '/home/cyril/chrome/linux-153.0.8010.47/chrome-linux64/chrome';
+const CHROME = process.env.HLTV_TEST_BROWSER || chromium.executablePath();
 const DARK_VARS = `:root{--vscode-editor-background:#1e1e1e;--vscode-foreground:#cccccc;--vscode-descriptionForeground:#9d9d9d;--vscode-panel-border:#3c3c3c;--vscode-list-hoverBackground:#2a2d2e;--vscode-textLink-foreground:#3794ff;--vscode-charts-green:#89d185;--vscode-errorForeground:#f48771;--vscode-editor-font-family:monospace}`;
 
 async function main(): Promise<void> {

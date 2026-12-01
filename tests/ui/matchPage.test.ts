@@ -30,7 +30,7 @@ import { t } from '../../src/i18n';
 
 const ROOT = process.cwd();
 const FIX = (...p: string[]): string => path.resolve(ROOT, 'tests', 'fixtures', ...p);
-const CHROME = '/home/cyril/chrome/linux-153.0.8010.47/chrome-linux64/chrome';
+const CHROME = process.env.HLTV_TEST_BROWSER || chromium.executablePath();
 const SHOTS = '/tmp/hltv-audit/match';
 /** The two variable sets of scripts/native-preview.ts (Dark+ / Light+). */
 const DARK_VARS =

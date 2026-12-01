@@ -16,10 +16,7 @@
  *     --keep          leave VS Code and its debug port open for playwright-cli attach
  *     --no-themes     the current theme only
  *     --attended     a Cloudflare check waits for a human (10 min) instead of giving up
- *     --chrome=google-chrome | <path>   the engine's browser (default: Chrome for Testing)
- *     --profile=<user-data-dir>          to seed the engine's browser profile from (default: the
- *                                        browser's default profile — a copy, so a Cloudflare check
- *                                        the user passed there carries over); --profile= seeds nothing
+ *     --chrome=<path>  use a specific browser executable (default: standard extension discovery)
  *     --vscode=<dir>  the portable VS Code (default: newest under ~/.cache/hltv-acceptance)
  *
  * Output: /tmp/hltv-vscode-acceptance/<date>/ — run.log, report.json, shot-*.png.
@@ -34,8 +31,6 @@ const path = require('node:path');
 const ROOT = path.resolve(__dirname, '..', '..');
 const CACHE = path.join(os.homedir(), '.cache', 'hltv-acceptance');
 const BUILD = path.join(ROOT, '.test-build', 'acceptance');
-const USER_DATA = path.join(CACHE, 'user-data');
-const EXTENSION_ID = 'local.hltv-browser-vscode-extension';
 const RUN_MS_MAX = 30 * 60_000;
 
 const args = process.argv.slice(2);
@@ -67,28 +62,6 @@ function findVSCode() {
   return dirs.sort((a, b) => b.localeCompare(a, 'en', { numeric: true }))[0];
 }
 
-/** Chrome for Testing (the browser the engine prefers): the newest under ~/chrome. Else Google Chrome. */
-function defaultChrome() {
-  const base = path.join(os.homedir(), 'chrome');
-  const versions = fs.existsSync(base) ? fs.readdirSync(base).filter((name) => name.startsWith('linux-')) : [];
-  const newest = versions.sort((a, b) => a.localeCompare(b, 'en', { numeric: true })).at(-1);
-  const testing = newest ? path.join(base, newest, 'chrome-linux64', 'chrome') : null;
-  if (testing && fs.existsSync(testing)) {
-    return { binary: testing, flavor: 'chrome-for-testing', profile: path.join(os.homedir(), '.config', 'google-chrome-for-testing') };
-  }
-  const google = ['/usr/bin/google-chrome-stable', '/usr/bin/google-chrome'].find((file) => fs.existsSync(file));
-  if (google) {
-    return { binary: google, flavor: 'google-chrome', profile: path.join(os.homedir(), '.config', 'google-chrome') };
-  }
-  throw new Error('no Chrome for Testing under ~/chrome and no Google Chrome: pass --chrome=<path>');
-}
-
-/** The engine names a profile directory after the browser (engine.ts, profileLabel). */
-function profileLabel(flavor, executablePath) {
-  const version = /(\d+\.\d+\.\d+\.\d+)/.exec(executablePath);
-  return version ? `${flavor}-${version[1]}` : flavor;
-}
-
 function freePort() {
   return new Promise((resolve, reject) => {
     const server = net.createServer();
@@ -113,11 +86,12 @@ const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 
 async function main() {
   const vscodeDir = findVSCode();
-  const chrome = arg('chrome') ? { binary: path.resolve(arg('chrome')), flavor: 'configured', profile: path.join(os.homedir(), '.config', 'google-chrome') } : defaultChrome();
-  if (!fs.existsSync(chrome.binary)) {
-    throw new Error(`no browser at ${chrome.binary}`);
+  const chrome = arg('chrome');
+  if (chrome !== undefined && (typeof chrome !== 'string' || !chrome || !fs.existsSync(chrome))) {
+    throw new Error('pass an existing browser executable with --chrome=<path>');
   }
   const out = path.join(os.tmpdir(), 'hltv-vscode-acceptance', new Date().toISOString().replace(/[:.]/g, '-'));
+  const userData = path.join(out, 'user-data');
   fs.mkdirSync(out, { recursive: true });
   const runLog = path.join(out, 'run.log');
   fs.writeFileSync(runLog, '');
@@ -152,8 +126,8 @@ async function main() {
   fs.writeFileSync(path.join(BUILD, 'acceptance.json'), JSON.stringify(flags));
 
   // the throwaway VS Code's settings and storage
-  const userDir = path.join(USER_DATA, 'User');
-  fs.mkdirSync(path.join(userDir, 'globalStorage', EXTENSION_ID), { recursive: true });
+  const userDir = path.join(userData, 'User');
+  fs.mkdirSync(userDir, { recursive: true });
   fs.mkdirSync(path.join(CACHE, 'extensions'), { recursive: true });
   const settings = {
     'workbench.colorTheme': 'Default Dark Modern',
@@ -164,34 +138,14 @@ async function main() {
     'extensions.autoCheckUpdates': false,
     'extensions.autoUpdate': false,
     'window.restoreWindows': 'none',
-    // the profile carries a passed check: a windowed session from the start is the configuration measured to work
-    'hltv.headless': false,
   };
-  if (chrome.flavor === 'configured') {
-    settings['hltv.browserPath'] = chrome.binary;
+  if (chrome) {
+    settings['hltv.browserPath'] = path.resolve(chrome);
   }
   fs.writeFileSync(path.join(userDir, 'settings.json'), JSON.stringify(settings, null, 2));
 
-  // the engine's storage starts empty — a first run — except for the browser profile
-  const dev = path.join(userDir, 'globalStorage', EXTENSION_ID, 'dev');
-  fs.rmSync(dev, { recursive: true, force: true });
-  const seed = arg('profile', chrome.profile);
-  let seeded = 'nothing';
-  if (seed) {
-    if (!fs.existsSync(seed)) {
-      throw new Error(`no profile to seed from at ${seed}`);
-    }
-    const profileDir = path.join(dev, 'browser-profile', profileLabel(chrome.flavor, chrome.binary));
-    fs.mkdirSync(profileDir, { recursive: true });
-    // a copy, lock files left out: the default profile stays the user's, open or not
-    const copy = spawnSync('sh', ['-c', `tar -C "$1" -cf - --exclude='Singleton*' . | tar -C "$2" -xf -`, 'sh', seed, profileDir], { stdio: 'inherit' });
-    if (copy.status !== 0) {
-      throw new Error(`could not copy ${seed} into the engine's profile`);
-    }
-    seeded = `a copy of ${seed}`;
-  }
   log(`VS Code ${vscodeDir}`);
-  log(`browser ${chrome.binary}; engine profile ${seeded}`);
+  log(`browser ${settings['hltv.browserPath'] ?? 'chosen by the extension'}`);
   log(`output ${out}`);
 
   // the display, the host — each in a process group of its own, to be stopped as a whole
@@ -211,7 +165,7 @@ async function main() {
       '--disable-updates',
       '--disable-workspace-trust',
       '--skip-release-notes',
-      `--user-data-dir=${USER_DATA}`,
+      `--user-data-dir=${userData}`,
       `--extensions-dir=${path.join(CACHE, 'extensions')}`,
       `--remote-debugging-port=${flags.port}`,
       `--extensionDevelopmentPath=${ROOT}`,
@@ -256,7 +210,7 @@ async function main() {
   }
   await sleep(1500);
   if (flags.keepOpen) {
-    fs.writeFileSync(path.join(CACHE, 'session.json'), JSON.stringify({ port: flags.port, display, out }, null, 2));
+    fs.writeFileSync(path.join(CACHE, 'session.json'), JSON.stringify({ port: flags.port, display, out, userData }, null, 2));
     log(`VS Code stays open: playwright-cli attach --cdp=http://127.0.0.1:${flags.port} — stop it with: node scripts/acceptance/run.cjs --stop`);
     process.off('exit', stop);
     process.exit(0);
@@ -281,8 +235,8 @@ if (flag('stop')) {
   // --stop: the development host and display a --keep run left behind
   const sessionFile = path.join(CACHE, 'session.json');
   if (fs.existsSync(sessionFile)) {
-    const { display } = JSON.parse(fs.readFileSync(sessionFile, 'utf8'));
-    spawnSync('pkill', ['-f', `user-data-dir=${USER_DATA}`]);
+    const { display, userData = path.join(CACHE, 'user-data') } = JSON.parse(fs.readFileSync(sessionFile, 'utf8'));
+    spawnSync('pkill', ['-f', `user-data-dir=${userData}`]);
     spawnSync('pkill', ['-f', `Xvfb :${display} `]);
     fs.rmSync(sessionFile);
     log('stopped');

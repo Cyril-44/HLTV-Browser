@@ -60,3 +60,26 @@ test('src modules: existing pure functions keep their behaviour', () => {
   assert.equal(lines.length, 2);
   assert.deepEqual(normalizeReplay([]), []);
 });
+
+test('refresh detaches an in-flight snapshot and lets the new request own the entry', async () => {
+  for (const invalidate of ['delete', 'clear'] as const) {
+    const cache = new TtlCache<number>();
+    let finishOld!: (value: number) => void;
+    let finishNew!: (value: number) => void;
+    const old = new Promise<number>((resolve) => { finishOld = resolve; });
+    const fresh = new Promise<number>((resolve) => { finishNew = resolve; });
+
+    const original = cache.wrap('page', () => old);
+    if (invalidate === 'delete') cache.delete('page');
+    else cache.clear();
+    const refreshed = cache.wrap('page', () => fresh);
+
+    finishOld(1);
+    assert.equal(await original, 1);
+    assert.equal(cache.get('page'), undefined);
+    const joined = cache.wrap('page', async () => assert.fail('the refreshed request should remain in flight'));
+    finishNew(2);
+    assert.deepEqual(await Promise.all([refreshed, joined]), [2, 2]);
+    assert.equal(cache.get('page'), 2);
+  }
+});

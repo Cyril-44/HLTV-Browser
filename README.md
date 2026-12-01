@@ -145,20 +145,16 @@ HLTV
 ### 总体分层
 
 ```
-┌───────────────────────────── VSCode ─────────────────────────────┐
-│  views/（四个树视图）      detail/（编辑器内 webview 详情页）          │
-│      │                        │                                    │
-│      └──────────┬─────────────┘                                    │
-│             hltv/ 数据层（api + 解析器 + 会话快照缓存）                │
-│                 │                                                  │
-│             engine.ts 浏览器引擎（playwright-core + 系统浏览器）      │
-│                 │                                                  │
-│             scorebot.ts（Engine.IO v4 polling，实时比分/击杀流）      │
-└────────────────────────── hltv.org ───────────────────────────────┘
+VS Code 树视图 / 详情页
+├─ 页面数据 → api.ts → 快照缓存 + HTML 解析器 → engine.ts
+├─ 实时比赛 → scorebot.ts → engine.ts
+├─ 样式与图片 → stylesheets.ts / media.ts → engine.ts
+└─ 验证按钮与提示 ← browserVerification.ts ← 浏览器的验证状态
+engine.ts → Chromium 会话 → HLTV
 ```
 
-- **浏览器引擎而非 HTTP 客户端**：HLTV 全站（除 RSS）按 TLS 指纹拦截非浏览器请求（实测 plain fetch / curl / got-scraping 全部 403），因此数据层基于 `playwright-core`（约 14MB 纯 JS，**不打包浏览器**）驱动 `~/chrome` 下的 Chrome for Testing，或系统已装的 Chrome / Edge / Chromium（可在设置 `hltv.browserPath` 指定）。
-- **持久 profile 与验证窗口**：引擎在扩展全局存储下保留浏览器 profile，并将完成验证的窗口继续用作工作会话。每个扩展会话首次确认遇到 Cloudflare 挑战时自动打开验证窗口，后续由用户主动发起验证。
+- **浏览器引擎**用 `playwright-core` 管理 Chromium 会话与页面读取。`api.ts` 管理页面路由与快照，`parse/` 从传入的 HTML 提取数据。
+- **验证界面**订阅引擎状态，并在 HLTV 侧栏提供操作入口。引擎负责保留会话和等待原站验证结果。
 - **请求克制**：导航严格串行并保持 1.5–3 秒随机礼貌间隔；**零请求拦截**（拦截子资源会破坏 CF 挑战页自身的探测脚本）；样式表按 URL 落盘缓存（URL 带版本号或内容哈希），跨会话不重复下载。
 - **scorebot 直连**：以页面上下文的 fetch 通过 Socket.IO（Engine.IO v4 polling）订阅实时数据。比分用 `readyForScores`，单场击杀日志和计分板用比赛页提供的令牌发送 `readyForMatch`。
 - **一页一抓**：页面一个会话内至多抓一次，缓存用到手动刷新；导航全串行且保持 ~1.5s 礼貌间隔。
@@ -173,8 +169,10 @@ src/
   dev/bridge.ts             # 仅开发宿主 / 测试运行时注册的内部命令 hltv._test.*（验收脚本用它驱动扩展）
   hltv/
     engine.ts               # playwright-core 浏览器引擎（持久 profile、单一会话、被拦时开窗口等人验证、限速）
-    api.ts                  # 高层 API（会话快照缓存，手动刷新清空；样式表整组到齐才算成功）
+    browserLaunchChoices.ts # 浏览器来源和启动顺序
+    api.ts                  # 页面路由、抓取、解析和会话快照
     cache.ts                # 带 in-flight 去重的快照缓存
+    stylesheets.ts          # 样式表加载、磁盘缓存和整组完整性
     scorebot.ts             # Engine.IO v4 polling 客户端（score/log/scoreboard），连接状态与代际令牌
     liveState.ts            # 比赛显示状态：页面卡片 × 实时比分帧 × 计分板 → 一个比分；计分板摘要
     liveLog.ts              # 击杀日志格式化（助攻归位、标记、回合分块）
@@ -188,12 +186,14 @@ src/
       eventPage.ts          # 赛事页：信息表/赛制/队伍/bracket JSON/瑞士轮，逐个赛段（瑞士轮、单双败、多阶段）
       news.ts               # 首页新闻列表 + 文章正文块 + 评论树
   views/
+    browserVerification.ts  # 侧栏验证命令及提示
     common.ts               # MatchNode（标题 "A - B"、展开卡片、live 比分）
     matchesView.ts resultsView.ts eventsView.ts newsView.ts
   detail/
     webviewCommon.ts        # 朴实无华的共享外壳（仅 VSCode 主题变量）：工具栏、加载/错误/空状态、主题跟随
     mediaBatch.ts           # 页面 ↔ 宿主的图片批次协议（批次 id 取代、取消）
-    matchPage.ts            # 实时计分板/击杀流/回合条/地图统计 + Both·T·CT·Eco 筛选
+    matchPage.ts            # 比赛详情面板生命周期
+    match/                  # 实时会话、比分展示模型、HTML 与 Webview 脚本样式
     eventPage.ts            # 赛制/对阵卡片/战队（图标按需开关）
     newsPage.ts             # 正文/评论/图片与嵌入控件按需加载
   util/time.ts
@@ -209,7 +209,7 @@ docs/research-notes.md      # HLTV 页面结构与 scorebot 协议研究笔记
 
 | 议题 | 决策 |
 | --- | --- |
-| 反爬 | Cloudflare 按 TLS 指纹拦截 → playwright-core + 系统浏览器（真 Chromium TLS 栈）；导航串行 + 礼貌间隔 + 挑战重试梯度 + **会话级快照缓存（仅手动刷新清空）** |
+| 页面读取 | Playwright 浏览器会话串行导航，带请求间隔和会话快照缓存 |
 | 时区 | 只解析 `data-unix` / epoch，本地渲染（HLTV 显示文本随请求方地理/时区设置变化，不可信） |
 | 实时数据 | scorebot socket.io polling：`score`（比分/半场/胜负）、`log`（击杀流，如 `ZywOo 击杀 mo0N [ak47] (HS)`）、`scoreboard`（选手实时 $/K/A/D/ADR/存活） |
 | 选手统计 | Both / T / CT 三套表与传统 / Eco 调整两套列**全部内嵌于比赛页 HTML**（网站本身就是纯前端显隐切换），切侧零网络请求 |
@@ -233,26 +233,17 @@ docs/research-notes.md      # HLTV 页面结构与 scorebot 协议研究笔记
 
 ## 使用前提
 
-扩展需要一个 Chromium 系浏览器用于抓取（Cloudflare TLS 指纹要求），按以下顺序自动发现：
+扩展需要 Chromium 系浏览器，按以下顺序尝试：
 
-1. 设置 `hltv.browserPath` 指定的浏览器；
-2. **Chrome for Testing**（`npx @puppeteer/browsers install chrome@stable` 安装；自动扫描 `~/chrome` 与 `~/.cache/puppeteer`，`~/chrome` 优先、其中取最新版本）；
-3. 系统 **Google Chrome**；
-4. 系统 **Microsoft Edge**；
-5. Playwright 管理的 Chromium（`~/.cache/ms-playwright`）。
+1. `hltv.browserPath` 指定的浏览器路径。
+2. 系统安装的 Google Chrome 或 Microsoft Edge。
+3. Playwright 管理的 Chromium。
 
-扩展默认以无头方式启动浏览器。首次遇到 Cloudflare 挑战时，会在可见窗口中打开被拦截的页面，验证通过后继续加载，并保留该窗口作为工作会话。再次遇到挑战，或首次验证被关闭或超时后，可通过提示上的「立即验证」或命令 **`HLTV: 验证 Cloudflare 访问`** 主动打开验证窗口，完成后重试页面。验证窗口需要图形界面。设置 `hltv.headless=false` 可从启动时就显示浏览器窗口。
+扩展默认以无头方式启动浏览器。遇到 Cloudflare 挑战时，HLTV 侧栏标题栏会显示盾牌按钮。点击后可打开或调出 HLTV 的验证窗口，并在其中手动验证。首次遇到挑战会自动打开窗口，也可使用提示上的「立即验证」或命令 **`HLTV: 验证 Cloudflare 访问`**。验证窗口需要图形界面。设置 `hltv.headless=false` 可从启动时就显示浏览器窗口。
 
 **验证窗口的浏览器必须能连通 `challenges.cloudflare.com`** —— 如果你的正常浏览器是走代理打开 HLTV 的，请把代理地址填入设置 `hltv.proxyServer`（如 `http://127.0.0.1:7890`，留空则回退到 `HTTPS_PROXY`/`HTTP_PROXY` 环境变量），否则验证流程会因网络不通而无法完成。
 
-若 IP 已进入"挑战循环"（真人验证也立即失效），两条路：
-
-1. **等待冷却**（通常数小时至一天）；
-2. **逃生通道**：用日常浏览器（信誉良好、可正常打开 hltv.org，且与扩展共用同一公网 IP）复制通行证：
-   - F12 → Application（应用）→ Cookies → `https://www.hltv.org` → 复制 `cf_clearance` 的值 → 填入设置 `hltv.cfClearance`；
-   - F12 → Console 输入 `navigator.userAgent` → 复制完整 UA 串 → 填入设置 `hltv.userAgent`（两者必须来自同一浏览器，cookie 只在 UA 匹配时有效）。
-
-   填好后引擎会以新的会话重新启动并带上这对 cookie/UA，不必等待退避。注意站点签发的 `cf_clearance` 有效期很短（实测过期时间等于创建时间），它只是应急手段。
+验证超时后，扩展关闭挑战标签页并暂停后续页面读取。可以通过侧栏的盾牌按钮再次发起验证。
 
 ## 开发
 
@@ -261,6 +252,8 @@ npm install
 npm run compile   # 类型检查 + 打包到 dist/
 npm test          # 全部测试（见下）
 ```
+
+离线 Webview 测试使用 Playwright 管理的 Chromium。可以运行 `npx playwright-core install chromium` 安装，或用 `HLTV_TEST_BROWSER` 指定已安装的浏览器可执行文件。
 
 在 VSCode 中按 `F5` 启动扩展开发宿主（会自动启动 `npm: watch` 构建任务）。开发宿主与已安装的扩展共用存储目录，所以它的浏览器 profile 与缓存放在 `dev/` 子目录里，两者不会同时占用一个 profile。
 
@@ -284,7 +277,7 @@ npm test          # 全部测试（见下）
 - 它需要一个 Linux 版 VS Code。默认使用 `~/.cache/hltv-acceptance/vscode-<版本>/` 下的**免安装**拷贝（自行下载解压一次即可，`--vscode=<目录>` 可指定），在 Xvfb 虚拟显示器里启动，不动你自己正在运行的 VS Code、设置和桌面；
 - 以 `--extensionDevelopmentPath` 加载本扩展，开 DevTools 端口，`scripts/acceptance/acceptance.ts` 在扩展宿主里通过**测试桥**（`src/dev/bridge.ts`，只在开发宿主 / 测试运行里注册的 `hltv._test.*` 命令）驱动扩展，Playwright 经调试端口读取真实 webview 的 DOM 并截图；
 - 覆盖：四个树视图、直播卡展开、比赛页（BO1/BO3/BO5/直播/未开始）、赛事页（大赛/小赛，队标关与开）、赛果「加载更多」、新闻（媒体关与开）、打不开的页面、浅色主题、窄窗口；报告引擎在整轮里的状态变化（含 Cloudflare 路径）；
-- 默认无人值守：遇到 Cloudflare 验证等 90 秒即放弃。引擎的浏览器 profile 会从你默认 profile **复制**一份（`--profile=`，`--profile=` 留空则不复制），所以你在日常浏览器里刚通过的验证会直接带过来；
+- 验收使用独立浏览器 profile，可用 `--chrome=<路径>` 指定测试浏览器。默认无人值守，遇到 Cloudflare 挑战等待 90 秒。
 - 产物在 `/tmp/hltv-vscode-acceptance/<时间>/`：`run.log`、`report.json`、`shot-*.png`。`--keep` 让 VS Code 留在后台并保持调试端口，随后可用 `playwright-cli attach --cdp=http://127.0.0.1:<端口>` 继续查看，`run.cjs --stop` 收尾。
 
 开发辅助：`scripts/parse-check.ts`（对 `docs/research-notes.md` 所述页面快照做解析回归）。

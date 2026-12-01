@@ -26,7 +26,7 @@ import { readyForMatch } from '../helpers/fake-scorebot';
 const ROOT = process.cwd();
 const FIX = (...p: string[]): string => path.resolve(ROOT, 'tests', 'fixtures', ...p);
 const MATCH_PATH = '/matches/2400898/el-macaron-vs-desperategirls-cis-esports-league-cyberclash-women-season-1';
-const CHROME = '/home/cyril/chrome/linux-153.0.8010.47/chrome-linux64/chrome';
+const CHROME = process.env.HLTV_TEST_BROWSER || chromium.executablePath();
 
 interface Rec {
   t: number;
@@ -298,7 +298,7 @@ const readDom = (page: Page): Promise<Dom> =>
     };
   });
 
-test('REPLAY: the real recording of match 2400898 — one merged score, keyed scoreboard rows with weapons, every kill on its own line', { skip: SKIP ?? (existsSync(CHROME) ? false : 'Chrome for Testing missing'), timeout: 90000 }, async () => {
+test('REPLAY: the real recording of match 2400898 — one merged score, keyed scoreboard rows with weapons, every kill on its own line', { skip: SKIP ?? (existsSync(CHROME) ? false : `browser missing at ${CHROME}`), timeout: 90000 }, async () => {
   const { script, packets } = recording();
   const fact = truth(packets);
   const headshots = fact.kills.filter((k) => k.headShot).length;
