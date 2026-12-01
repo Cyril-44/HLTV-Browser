@@ -160,7 +160,7 @@ export function fixedClock(t: TestContext): void {
 export const readyFor = (...listIds: number[]): string => `42["readyForScores","{\\"token\\":\\"\\",\\"listIds\\":[${listIds.join(',')}]}"]`;
 
 /** The exact readyForMatch body for one id — format pinned by hand. */
-export const readyForMatch = (listId: number): string => `42["readyForMatch","{\\"token\\":\\"\\",\\"listId\\":\\"${listId}\\"}"]`;
+export const readyForMatch = (listId: number, token = ''): string => `42["readyForMatch","{\\"token\\":\\"${token}\\",\\"listId\\":\\"${listId}\\"}"]`;
 
 /** SYNTHETIC ScoreFrame (src/hltv/types.ts); team ids and map are invented. */
 export function scoreFrame(listId: number, rounds: number): ScoreFrame {

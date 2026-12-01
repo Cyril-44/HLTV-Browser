@@ -21,6 +21,7 @@ import { openMatchDetail } from '../../src/detail/matchPage';
 import { t } from '../../src/i18n';
 import { LogItem, ScoreFrame } from '../../src/hltv/types';
 import { summarizeScoreboard } from '../../src/hltv/liveState';
+import { readyForMatch } from '../helpers/fake-scorebot';
 
 const ROOT = process.cwd();
 const FIX = (...p: string[]): string => path.resolve(ROOT, 'tests', 'fixtures', ...p);
@@ -137,10 +138,10 @@ function truth(packets: Packet[]): Truth {
 }
 
 /** Engine stubs: the page comes from the capture, the socket from the recording (replayable from the start). */
-function stubEngine(pageHtml: string, script: Rec[]): { cursor: () => number; restart: () => void; calls: string[] } {
-  const stub = { pos: 0, calls: [] as string[] };
+function stubEngine(pageHtml: string, script: Rec[]): { cursor: () => number; restart: () => void; calls: string[]; posts: string[] } {
+  const stub = { pos: 0, calls: [] as string[], posts: [] as string[] };
   (engine as unknown as { getHtml: () => Promise<string> }).getHtml = async () => pageHtml;
-  (engine as unknown as { contextFetch: (url: string, init?: { method?: string }) => Promise<unknown> }).contextFetch = async (url: string, init?: { method?: string }) => {
+  (engine as unknown as { contextFetch: (url: string, init?: { method?: string; body?: string }) => Promise<unknown> }).contextFetch = async (url, init) => {
     stub.calls.push(`${init?.method ?? 'GET'} ${url.includes('sid=') ? 'poll' : 'handshake'}`);
     while (stub.pos < script.length) {
       const rec = script[stub.pos++];
@@ -150,6 +151,7 @@ function stubEngine(pageHtml: string, script: Rec[]): { cursor: () => number; re
         return { status: rec.status, body: rec.body };
       }
       if (isPost && init?.method === 'POST') {
+        stub.posts.push(init.body ?? '');
         return { status: rec.status, body: 'ok' };
       }
       if (!isHandshake && !isPost && !init) {
@@ -167,6 +169,7 @@ function stubEngine(pageHtml: string, script: Rec[]): { cursor: () => number; re
       stub.pos = 0;
     },
     calls: stub.calls,
+    posts: stub.posts,
   };
 }
 
@@ -230,6 +233,8 @@ interface Dom {
   stamped: number;
   killTexts: { id: string | null; text: string; flags: string[] }[];
 }
+
+const killIds = (dom: Dom): number[] => dom.killTexts.flatMap((line) => line.id === null ? [] : [Number(line.id)]);
 
 const readDom = (page: Page): Promise<Dom> =>
   page.evaluate(() => {
@@ -303,7 +308,9 @@ test('REPLAY: the real recording of match 2400898 — one merged score, keyed sc
   const lastPlayers = [...fact.lastBoard.CT, ...fact.lastBoard.TERRORIST];
   const liveMapScore = `${wire['2'].scores[t1]} : ${wire['2'].scores[t2]}`;
 
-  const pageHtml = readFileSync(FIX('html', 'match-live2-2400898.html'), 'utf8');
+  const token = 'synthetic-replay-token';
+  const pageHtml = readFileSync(FIX('html', 'match-live2-2400898.html'), 'utf8')
+    .replace(/data-scorebot-token="[^"]*"/, `data-scorebot-token="${token}"`);
   const stub = stubEngine(pageHtml, script);
   disposeLeftovers();
   openMatchDetail(MATCH_PATH);
@@ -312,6 +319,7 @@ test('REPLAY: the real recording of match 2400898 — one merged score, keyed sc
   await until(() => stub.cursor() >= script.length && posted.some((m) => m.type === 'status' && m.state === 'live'));
   let browser: Browser | null = null;
   try {
+    assert.equal(stub.posts[2], readyForMatch(2400898, token), 'the live match subscription uses the token parsed from the page');
     // ---- host: the backlog is rendered once, every Kill event is one line ----
     const firstReset = posted.findIndex((m) => m.type === 'log' && m.reset);
     assert.ok(firstReset > 0, 'the backlog was posted');
@@ -382,6 +390,15 @@ test('REPLAY: the real recording of match 2400898 — one merged score, keyed sc
       await page.goto('file://' + file);
       await settle(page);
       assert.deepEqual(fromPage, [{ type: 'ready' }], 'a booting page announces itself once');
+
+      await page.evaluate((m) => window.postMessage(m, '*'), posted[firstReset]);
+      await settle(page);
+      const history = await readDom(page);
+      assert.deepEqual(
+        killIds(history),
+        fact.kills.slice(0, history.killLines).map((kill) => kill.eventId),
+        'the recorded history starts with the newest kill at the top',
+      );
 
       const live = posted.slice(0, before);
       for (const msg of live) {
@@ -475,6 +492,8 @@ test('REPLAY: the real recording of match 2400898 — one merged score, keyed sc
       // the kill log
       const liveLogLines = live.filter((m) => m.type === 'log').flatMap((m) => (m.lines as { type?: string }[]) ?? []);
       assert.equal(dom.killLines, fact.kills.length, 'page: every Kill event has its own line');
+      const newestFirst = fact.kills.map((kill) => kill.eventId).sort((a, b) => b - a);
+      assert.deepEqual(killIds(dom), newestFirst, 'live kills go above the history');
       assert.equal(dom.hsTags, headshots, 'page: every headshot kill carries the HS tag');
       assert.equal(dom.logLines, liveLogLines.filter((l) => l.type !== 'assist-merged').length, 'page: one DOM line per rendered line');
       assert.ok(dom.stamped > 0, 'live lines carry the clock stamp');
@@ -546,6 +565,7 @@ test('REPLAY: the real recording of match 2400898 — one merged score, keyed sc
       assert.deepEqual(after.rows, dom.rows, 'scoreboard unchanged by the snapshot');
       assert.deepEqual(after.teamHeads, dom.teamHeads, 'team headers unchanged by the snapshot');
       assert.equal(after.killLines, dom.killLines, 'the replayed log has every kill again');
+      assert.deepEqual(killIds(after), newestFirst, 'a ready snapshot preserves newest-first order');
       assert.equal(after.hsTags, headshots);
       assert.equal(after.logLines, dom.logLines, 'and exactly as many lines as the live pass');
       assert.deepEqual(pageErrors, []);

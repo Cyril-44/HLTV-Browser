@@ -42,8 +42,6 @@ const ua = (major: number): string =>
   `Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/${major}.0.0.0 Safari/537.36`;
 /** The time a challenge gets to clear before the session counts as blocked. */
 const BLOCKED_WAIT = 20_000;
-/** The time after an episode in which no second one starts. */
-const COOLDOWN = 120_000;
 
 interface Launch {
   dir: string;
@@ -88,6 +86,8 @@ const settings = (values: Record<string, unknown>): void => {
 };
 
 const realHome = process.env.HOME;
+const realDisplay = process.env.DISPLAY;
+const realWaylandDisplay = process.env.WAYLAND_DISPLAY;
 const realWarning = vscode.window.showWarningMessage;
 const realError = vscode.window.showErrorMessage;
 const roots: string[] = [];
@@ -121,6 +121,7 @@ function sandbox(): Sandbox {
   const home = path.join(root, 'home');
   fs.mkdirSync(home);
   process.env.HOME = home;
+  process.env.DISPLAY = ':synthetic';
   const dir = path.join(root, 'storage');
   const engine = new HltvEngine();
   engine.setStoragePath(dir);
@@ -135,6 +136,10 @@ function sandbox(): Sandbox {
 
 afterEach(() => {
   process.env.HOME = realHome;
+  if (realDisplay === undefined) delete process.env.DISPLAY;
+  else process.env.DISPLAY = realDisplay;
+  if (realWaylandDisplay === undefined) delete process.env.WAYLAND_DISPLAY;
+  else process.env.WAYLAND_DISPLAY = realWaylandDisplay;
   vscode.window.showWarningMessage = realWarning;
   vscode.window.showErrorMessage = realError;
   while (roots.length) {
@@ -224,26 +229,6 @@ function humanClick(): { click: () => void } {
       release();
     },
   };
-}
-
-/**
- * Nobody answers a window that already exists: its first clearance poll
- * waits until release(), and then the user closes the window.
- */
-function unanswered(): { release: () => void } {
-  let release!: () => void;
-  const gate = new Promise<void>((resolve) => {
-    release = resolve;
-  });
-  let holding = true;
-  fake.state.onWait = (ms: number, page: FakePage) => {
-    if (!holding || page.context().launch.headless || ms !== 1000) {
-      return undefined;
-    }
-    holding = false;
-    return gate.then(() => page.context().close());
-  };
-  return { release };
 }
 
 type Mode = 'omit' | 'include';
@@ -468,10 +453,10 @@ test('a challenge nobody answers: bounded wait, blocked reported, one window on 
   ]);
   assert.deepEqual(warnings, [[t('cf.verifyPrompt'), t('cf.verifyNow')]]);
 
-  // inside the backoff a load is refused outright — no challenge page is
-  // loaded (F11: do not hammer), a stylesheet is not even tried, and the
-  // user is not asked again
+  // Queued and later requests leave the paused session alone, even after
+  // the old backoff interval has elapsed.
   const loadsSoFar = fake.state.navigations.length;
+  fake.clock.advance(35 * 60_000);
   await assert.rejects(engine.getHtml(RESULTS), new RegExp(CF_REQUIRED));
   assert.equal(await engine.getText(CSS), '');
   assert.equal(fake.state.navigations.length, loadsSoFar);
@@ -480,13 +465,12 @@ test('a challenge nobody answers: bounded wait, blocked reported, one window on 
   await assert.rejects(engine.contextFetch(SCOREBOT), new RegExp(CF_REQUIRED));
   assert.equal(fake.state.navigations.length, loadsSoFar, 'nothing is parked for a known-blocked session either');
 
-  // after the backoff the next request opens a window again (a human was
-  // needed once) and, the site now letting it through, loads normally
+  // Verification initiated by the user resumes page loads.
   fake.state.site = () => true;
-  fake.clock.advance(COOLDOWN + 1);
+  assert.equal(await engine.verifyInteractive(), true);
   assert.ok((await engine.getHtml(RESULTS)).includes(REAL_NAV));
   assert.equal(windows().length, 2);
-  assert.deepEqual(statuses.slice(8), ['blocked', 'launching', 'ready', 'navigating']);
+  assert.deepEqual(statuses.slice(8), ['blocked', 'verifying', 'ready', 'navigating']);
   const settled = windowContext().bounds.at(-1)?.params as { bounds: Record<string, unknown> };
   assert.equal(settled.bounds.windowState, 'normal');
   assert.ok((settled.bounds.width as number) <= 600, 'and goes back to a small window');
@@ -562,7 +546,7 @@ test('verification: the blocked page is what the human is shown; once cleared th
   assert.ok((settled.bounds.width as number) <= 600, 'out of the way again once nobody is needed');
 });
 
-test('a challenge on a verified session is answered in the same window (F11): no other window, and the load answers with the cleared page', async () => {
+test('a challenge soon after a successful verification waits for the user to bring the same window forward', async () => {
   const { engine, statuses } = sandbox();
   // SYNTHETIC (F11): the site challenges the profile again some time after it passed
   let acceptWindow = false;
@@ -577,10 +561,16 @@ test('a challenge on a verified session is answered in the same window (F11): no
 
   // challenged again: the wait goes on in the session window, on the page it already shows
   acceptWindow = false;
-  const human2 = humanClick();
-  const again = engine.getHtml(EVENTS);
-  await until(() => statuses.at(-1) === 'verifying');
+  const fronts = fake.state.front.length;
+  await assert.rejects(engine.getHtml(EVENTS), new RegExp(CF_REQUIRED));
   assert.equal(windows().length, 1, 'no other window');
+  assert.equal(fake.state.front.length, fronts, 'the existing window stays in the background');
+  assert.deepEqual(warnings[1], [t('cf.verifyAgain'), t('cf.verifyNow')]);
+
+  const human2 = humanClick();
+  const again = engine.verifyInteractive();
+  const duplicate = engine.verifyInteractive();
+  await until(() => statuses.at(-1) === 'verifying');
   assert.deepEqual(
     fake.state.navigations.filter((n) => !n.context.launch.headless).map((n) => n.url),
     [MATCHES, RESULTS, EVENTS],
@@ -589,7 +579,7 @@ test('a challenge on a verified session is answered in the same window (F11): no
   assert.equal(warnings.length, 2, 'and the user is told once per wait');
   acceptWindow = true;
   human2.click();
-  assert.ok((await again).includes(REAL_NAV));
+  assert.deepEqual(await Promise.all([again, duplicate]), [true, true]);
   assert.equal(windows().length, 1);
   assert.deepEqual(fake.state.launches.length, 3, 'probe, headless session, the one window');
   assert.deepEqual(statuses, [
@@ -605,6 +595,11 @@ test('a challenge on a verified session is answered in the same window (F11): no
     'verifying',
     'ready',
   ]);
+
+  await windowContext().close();
+  fake.state.site = () => true;
+  assert.ok((await engine.getHtml(RESULTS)).includes(REAL_NAV));
+  assert.equal(windows().length, 1, 'closing the verified window does not reopen it on an ordinary load');
 });
 
 test('verifyInteractive() on a session that is not blocked opens the window by itself and leaves that window as the session', async () => {
@@ -629,65 +624,33 @@ test('verifyInteractive() on a session that is not blocked opens the window by i
   assert.deepEqual(statuses, ['verifying', 'ready', 'navigating']);
 });
 
-test('backoff: after a wait nobody answered no second window opens inside the backoff; the next block after it gets one', async () => {
+test('unrecognised error pages and normal pages discussing Cloudflare never request verification', async () => {
   const { engine, statuses } = sandbox();
-  // SYNTHETIC: nothing clears while the profile is challenged…
-  fake.state.site = () => false;
-  const user = windowHeldByUser();
-  const first = outcome(engine.getHtml(MATCHES));
-  await until(() => statuses.at(-1) === 'verifying');
-  user.release();
-  assert.equal(await first, CF_REQUIRED);
-  await until(() => statuses.at(-1) === 'error');
-
-  // …so a load right after the failure is refused, and opens nothing
-  fake.clock.advance(10_000);
-  const loadsBefore = fake.state.navigations.length;
-  await assert.rejects(engine.getHtml(RESULTS), new RegExp(CF_REQUIRED));
-  assert.equal(fake.state.navigations.length, loadsBefore, 'no challenge page is loaded for a known-blocked session');
-  assert.equal(windows().length, 1, 'no second window inside the backoff');
-  assert.equal(warnings.length, 1);
-
-  // two minutes later the site lets windows through: the next load opens a
-  // window again and needs nobody
-  fake.clock.advance(COOLDOWN);
-  fake.state.site = (_url: string, page: FakePage) => !page.context().launch.headless;
-  assert.ok((await engine.getHtml(EVENTS)).includes(REAL_NAV));
-  assert.equal(windows().length, 2);
-  const openedAt = fake.state.navigations.filter((n) => !n.context.launch.headless).map((n) => n.at);
-  assert.ok(openedAt[1] - openedAt[0] >= COOLDOWN, 'the second window came after the backoff');
-  assert.equal(statuses.filter((s) => s === 'verifying').length, 1, 'no new wait: the window loaded directly');
+  fake.state.site = (url: string) => url === MATCHES
+    ? '<html><title>Service unavailable</title><body>security verification service unavailable</body></html>'
+    : fake.REAL.replace('real page', 'A story about security verification');
+  assert.equal(await outcome(engine.getHtml(MATCHES)), t('engine.unexpectedPage'));
+  assert.ok((await engine.getHtml(RESULTS)).includes(REAL_NAV));
+  assert.ok(!statuses.includes('blocked'));
+  assert.equal(windows().length, 0);
+  assert.equal(warnings.length, 0);
 });
 
-test('backoff grows: a second unanswered wait pushes the next automatic one to five minutes', async () => {
+test('the Cloudflare response header identifies a challenge even without the English title', { skip: process.platform !== 'linux' }, async () => {
   const { engine, statuses } = sandbox();
-  fake.state.site = () => false;
-  for (let round = 0; round < 2; round++) {
-    // round 0: the headless session gives way to a window, whose navigation is held then closed by the user;
-    // round 1: the relaunched window exists from the start and nobody answers it
-    const user = round === 0 ? windowHeldByUser() : null;
-    const closer = round === 1 ? unanswered() : null;
-    const load = outcome(engine.getHtml(round === 0 ? MATCHES : RESULTS));
-    await until(() => statuses.at(-1) === 'verifying');
-    (user ?? closer)?.release();
-    assert.equal(await load, CF_REQUIRED);
-    await until(() => statuses.at(-1) === 'error');
-    if (round === 0) {
-      fake.clock.advance(COOLDOWN + 1);
-    }
-  }
-  // the first backoff (2 min) is over, the second one (5 min) is not
-  fake.clock.advance(COOLDOWN + 1);
-  const loadsBefore = fake.state.navigations.length;
-  await assert.rejects(engine.getHtml(EVENTS), new RegExp(CF_REQUIRED));
-  assert.equal(windows().length, 2, 'still inside the second backoff');
-  assert.equal(fake.state.navigations.length, loadsBefore);
-  fake.state.site = () => true;
-  fake.clock.advance(3 * 60_000);
-  assert.ok((await engine.getHtml(EVENTS)).includes(REAL_NAV), 'after it the load goes through');
+  delete process.env.DISPLAY;
+  delete process.env.WAYLAND_DISPLAY;
+  fake.state.site = () => '<html><title>请稍候</title><body>正在验证</body></html>';
+  fake.state.headers = () => ({ 'cf-mitigated': 'challenge' });
+  assert.equal(await outcome(engine.getHtml(MATCHES)), CF_REQUIRED);
+  assert.equal(await outcome(engine.getHtml(RESULTS)), CF_REQUIRED);
+  assert.deepEqual(warnings, [[t('cf.noDisplay')]]);
+  assert.equal(windows().length, 0);
+  assert.ok(!statuses.includes('verifying'));
+  assert.equal(fake.state.navigations.length, 1);
 });
 
-test('verifyInteractive() bypasses the backoff: right after an unanswered window the user can ask for another', async () => {
+test('a second user-initiated verification can be closed without scheduling another window', async () => {
   const { engine, statuses } = sandbox();
   fake.state.site = () => false;
   const user = windowHeldByUser();
@@ -705,7 +668,7 @@ test('verifyInteractive() bypasses the backoff: right after an unanswered window
   user2.release();
   assert.equal(await again, false);
   assert.equal(await outcome(engine.getHtml(RESULTS)), CF_REQUIRED);
-  assert.equal(windows().length, 2, 'the block that follows is inside the new backoff: no third window');
+  assert.equal(windows().length, 2, 'the block that follows opens no third window');
 });
 
 test('the warning carries a "Verify now" button, and clicking it asks for the verification', async () => {
@@ -842,7 +805,7 @@ test('manual clearance: the hltv.cfClearance cookie is added once after each lau
   );
 });
 
-test('the escape hatch filled in while the session is blocked is applied by a relaunch — no wait for the human, no waiting for the backoff', async () => {
+test('the escape hatch filled in while the session is blocked is applied by a relaunch', async () => {
   const { engine, statuses } = sandbox();
   // SYNTHETIC: the site accepts the pasted clearance once the engine sends it
   let trusted = false;
@@ -854,13 +817,13 @@ test('the escape hatch filled in while the session is blocked is applied by a re
   assert.equal(await first, CF_REQUIRED);
   await until(() => statuses.at(-1) === 'error');
 
-  // inside the cooldown the user pastes cf_clearance + UA from a trusted browser
+  // The user changes the existing manual settings while the session is paused.
   const pastedUa = 'Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/151.0.0.0 Safari/537.36';
   settings({ cfClearance: 'fresh-token', userAgent: pastedUa });
   trusted = true;
   assert.ok((await engine.getHtml(MATCHES)).includes(REAL_NAV));
   assert.equal(statuses.filter((s) => s === 'verifying').length, 1, 'no new wait for the human');
-  assert.ok(!liveContexts()[0].launch.headless, 'relaunched as a window: one was needed before');
+  assert.ok(liveContexts()[0].launch.headless, 'the relaunch honours the configured browser mode');
   const relaunch = sessions().at(-1) as Launch;
   assert.equal(relaunch.options.userAgent, pastedUa);
   assert.equal(relaunch.dir, sessions()[0].dir, 'the same profile');

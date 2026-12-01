@@ -329,7 +329,7 @@ class MatchDetailPage {
       this.render(gen);
       this.rendered = true;
       if (detail.scorebot) {
-        this.session = new ScorebotMatchSession(detail.scorebot.id, this.listenerFor(gen));
+        this.session = new ScorebotMatchSession({ ...detail.scorebot, token: detail.scorebotToken }, this.listenerFor(gen));
       }
     } catch (e) {
       if (gen !== this.generation) {
@@ -357,11 +357,12 @@ class MatchDetailPage {
       this.session = null;
       this.closing = old ? old.close() : this.closing;
       await this.closing;
+      const detail = this.detail;
       // disposed meanwhile: the generation moved on with it
-      if (this.disposed || gen !== this.generation || !this.detail?.scorebot) {
+      if (this.disposed || gen !== this.generation || !detail?.scorebot) {
         return;
       }
-      this.session = new ScorebotMatchSession(this.detail.scorebot.id, this.listenerFor(gen));
+      this.session = new ScorebotMatchSession({ ...detail.scorebot, token: detail.scorebotToken }, this.listenerFor(gen));
     } finally {
       this.reconnecting = false;
     }
@@ -1336,7 +1337,6 @@ function prependLog(m) {
   let stampAtPlant = null;
   if (m.bombPlanted && clock && clock.ms - (Date.now() - clock.at) > 40000) stampAtPlant = clockText();
   const frag = document.createDocumentFragment();
-  let added = false;
   for (const l of m.lines) {
     if (l.type === 'assist-merged' && l.id != null) {
       // a later batch paired an assist with a kill already on screen: update that line in place
@@ -1344,12 +1344,11 @@ function prependLog(m) {
       if (el) fillKill(el, l);
       continue;
     }
-    frag.appendChild(logLineEl(l, logPrefix(l, reset, stampAtPlant)));
-    added = true;
+    frag.prepend(logLineEl(l, logPrefix(l, reset, stampAtPlant)));
   }
-  // every line (backlog and live alike) goes in at the top, so time runs from
-  // bottom (earliest) to top (latest)
-  if (added) box.insertBefore(frag, box.firstChild);
+  // The formatter emits events in chronological order. Prepending each line
+  // reverses the batch, then prepending the batch puts it above older events.
+  if (frag.firstChild) box.prepend(frag);
   while (box.children.length > 2000) box.removeChild(box.lastChild);
   if (!reset) {
     if (m.bombPlanted) {

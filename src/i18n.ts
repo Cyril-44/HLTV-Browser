@@ -139,11 +139,14 @@ const en: Record<string, string> = {
   'match.h2hWins': 'Wins',
   'match.h2hOvertimes': 'Overtimes',
   // engine messages
-  'cf.verifyPrompt': 'HLTV is blocked by Cloudflare: the page is open in the HLTV browser window — complete the verification there and it loads here. The window stays open for later pages.',
+  'cf.verifyPrompt': 'Cloudflare has requested verification. Complete it in the HLTV browser window to continue loading this page.',
+  'cf.verifyAgain': 'Cloudflare has requested verification again. Select Verify now, complete the check, then retry the page.',
   'cf.verifyNow': 'Verify now',
+  'cf.noDisplay': 'Cloudflare verification needs a graphical browser window. The extension host has no display.',
   'cf.verifyIncomplete': 'Cloudflare verification was not completed (window closed or timed out); will retry later.',
   'cf.verifyWindowFail': 'Could not open the Cloudflare verification window (this environment may have no display): {msg}',
   'engine.noBrowser': 'HLTV Browser cannot find a usable browser. Install Microsoft Edge or Google Chrome, or set "hltv.browserPath".',
+  'engine.unexpectedPage': 'HLTV returned an unexpected page.',
   'engine.settings': 'Settings',
   // news detail page: media slots, refresh, stylesheet fallback
   'news.mediaFailed': 'Image could not be loaded',
@@ -336,11 +339,14 @@ const zh: Record<string, string> = {
   'match.h2hWins': '胜',
   'match.h2hOvertimes': '加时',
   // engine messages
-  'cf.verifyPrompt': 'HLTV 被 Cloudflare 拦截：该页面已在 HLTV 浏览器窗口中打开，请在那里完成验证，完成后这里会自动加载。该窗口会保留，用于之后的页面。',
+  'cf.verifyPrompt': 'Cloudflare 要求验证。请在 HLTV 浏览器窗口中完成验证，当前页面会继续加载。',
+  'cf.verifyAgain': 'Cloudflare 再次要求验证。请选择「立即验证」，完成后重试页面。',
   'cf.verifyNow': '立即验证',
+  'cf.noDisplay': 'Cloudflare 验证需要图形浏览器窗口，当前扩展宿主没有可用的显示环境。',
   'cf.verifyIncomplete': 'Cloudflare 验证未完成（窗口被关闭或超时），稍后将再次尝试。',
   'cf.verifyWindowFail': '无法打开 Cloudflare 验证窗口（当前环境可能没有图形界面）：{msg}',
   'engine.noBrowser': 'HLTV Browser 找不到可用的浏览器。请安装 Microsoft Edge 或 Google Chrome，或设置 "hltv.browserPath"。',
+  'engine.unexpectedPage': 'HLTV 返回了无法识别的页面。',
   'engine.settings': '设置',
   // news detail page: media slots, refresh, stylesheet fallback
   'news.mediaFailed': '图片加载失败',

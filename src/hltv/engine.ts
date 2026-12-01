@@ -2,7 +2,7 @@ import * as vscode from 'vscode';
 import * as path from 'node:path';
 import * as os from 'node:os';
 import * as fs from 'node:fs';
-import { chromium, BrowserContext, Cookie, Page } from 'playwright-core';
+import { chromium, BrowserContext, Cookie, Page, Response } from 'playwright-core';
 import { t } from '../i18n';
 import { SingleFlight } from '../util/singleFlight';
 
@@ -28,26 +28,11 @@ const BLOCKED_WAIT_MS = 20_000;
  * desk. Closing the window ends the wait sooner.
  */
 const VERIFY_WAIT_MS = 600_000;
-/**
- * After a wait nobody answered, the next automatic one starts no sooner than
- * this — growing, so an absent user is not reminded every couple of minutes
- * while a blocked session keeps refusing loads.
- */
-const BLOCK_BACKOFF_MS = [120_000, 300_000, 600_000, 1_200_000, 1_800_000];
-/**
- * One warning per verification wait. Two waits cannot follow each other
- * closer than the bounded block wait (20 s), so this only collapses a double
- * prompt inside one wait — a longer gap would swallow the warning of a
- * challenge that comes right after a pass.
- */
-const PROMPT_DEDUPE_MS = 5_000;
-
 type LaunchOptions = NonNullable<Parameters<typeof chromium.launchPersistentContext>[1]>;
 
 /**
  * The engine's clock and pause. Every wait and every deadline goes through
- * here, so the offline tests can run the throttle gap, the challenge wait
- * and the cooldown instantly.
+ * here, so the offline tests can run the throttle gap and challenge wait instantly.
  */
 export const engineTiming = {
   sleep: (ms: number): Promise<void> => new Promise((resolve) => setTimeout(resolve, ms)),
@@ -107,18 +92,10 @@ function profileLabel(flavor: string, executablePath: string): string {
  *   F10 /rss/news is a valid, tiny parking page for in-page fetches
  *   F11 a profile's passing state is NOT permanent: it gets challenged again
  *
- * Hence one persistent profile owned by the extension, launched with
- * Playwright's defaults plus ignoreDefaultArgs and the sanitized UA, and one
- * headless session context shared by every page:
- *
- *  - page loads stay strictly serial with a politeness gap; pages are cached
- *    by the api layer, so this engine is only hit on first load or refresh
- *  - a load still challenged after a bounded wait BLOCKS the session: no
- *    further page is loaded, the same profile is reopened in a visible window
- *    for the user (one verification episode at a time, at most one per
- *    cooldown), then the headless session resumes on the same profile
- *  - NO request interception of any kind — blocking subresources breaks the
- *    Cloudflare challenge's own probes
+ * Pages share a persistent browser context and load serially. The first
+ * confirmed challenge can open a visible window on the same profile. It
+ * becomes the session once the user verifies. Further challenges pause the
+ * session until the user asks to verify.
  */
 export class HltvEngine {
   /** Verbose diagnostics to the extension host console (dev aid). */
@@ -130,7 +107,7 @@ export class HltvEngine {
   private detectedChromeForTesting: string | null | undefined = undefined;
   private lastNavigation = 0;
 
-  /** The one headless session: null while nothing is launched, during a verification episode and after dispose(). */
+  /** The current browser session, including its window when verifying. */
   private context: BrowserContext | null = null;
   private launching: Promise<BrowserContext> | null = null;
   private closing: Promise<void> | null = null;
@@ -147,20 +124,12 @@ export class HltvEngine {
 
   /** The human verification wait in flight (inside the serial chain); null when none is running. */
   private waiting: Promise<string | null> | null = null;
-  /** When the last verification wait ended; the backoff counts from here. */
-  private lastWaitEnd = Number.NEGATIVE_INFINITY;
-  /** Verification waits in a row that nobody answered; selects the next backoff. */
-  private unansweredWaits = 0;
-  /** The page a human is asked to verify: the one whose load was blocked. */
-  private lastBlockedUrl = VERIFY_URL;
-  /** A page load was blocked and nothing since proved the session cleared again. */
-  private unresolvedBlock = false;
-  private promptedAt = Number.NEGATIVE_INFINITY;
+  private manualVerification = new SingleFlight<boolean>();
+  private verificationStarted = false;
+  private verificationNoticeOpen = false;
+  private blockedUrl: string | null = null;
   /** The session runs in a visible window: launched headful, or a human verified in it. */
   private sessionHeadful = false;
-  /** A human verification was needed in this extension session, so later launches open a window straight away. */
-  private preferHeadful = false;
-
   private statusListeners = new Set<EngineStatusListener>();
 
   /** Extension global storage — keeps the engine's own browser profile. */
@@ -189,7 +158,8 @@ export class HltvEngine {
    * One page load at a time. A load that is blocked waits — inside the
    * chain, like any other load — until a human cleared THAT page in the
    * session window, and then answers with the page it shows. Loads requested
-   * behind it simply run afterwards, in the session the human verified.
+   * behind it simply run afterwards, in the session the human verified. A
+   * later challenge pauses these loads until the user initiates verification.
    */
   public async getHtml(url: string, expandBrackets = false): Promise<string> {
     return this.serialize(() => this.navigate(url, expandBrackets));
@@ -203,10 +173,10 @@ export class HltvEngine {
     return this.serialize(async () => {
       // A known-blocked session must not load another challenge page (F11);
       // the stylesheet is simply unavailable.
-      if (this.waiting || (this.unresolvedBlock && this.inCooldown())) {
+      if (this.blockedUrl) {
         return '';
       }
-      const context = await this.ensureContext(false);
+      const context = await this.ensureContext();
       const page = await context.newPage();
       try {
         await page.goto(url, { waitUntil: 'domcontentloaded', timeout: 60000 }).catch(() => undefined);
@@ -357,22 +327,34 @@ export class HltvEngine {
   }
 
   /**
-   * On demand (the warning's button, the command palette): the page a human
-   * is asked to verify is opened in the session window now — backoff
-   * notwithstanding — or, while a verification wait is running, that wait is
-   * joined. Resolves to whether the site was reached.
+   * Opens the challenged page on demand, or brings the current verification
+   * window to the front while joining its wait.
    */
   public verifyInteractive(): Promise<boolean> {
     if (this.disposed) {
       return Promise.resolve(false);
     }
     if (this.waiting) {
+      const page = this.navPage;
+      if (page && !page.isClosed()) {
+        void this.presentWindow(page, true);
+      }
       return this.waiting.then((html) => html !== null);
     }
-    return this.serialize(async () => {
-      this.unansweredWaits = 0; // the user asked for it: no backoff
-      return (await this.verifyInWindow(this.lastBlockedUrl)) !== null;
-    });
+    if (!this.hasDisplay()) {
+      void vscode.window.showWarningMessage(t('cf.noDisplay'));
+      return Promise.resolve(false);
+    }
+    const verificationStarted = this.verificationStarted;
+    return this.manualVerification.run(() => this.serialize(async () => {
+      if (this.disposed) {
+        return false;
+      }
+      if (!verificationStarted && this.verificationStarted && !this.blockedUrl) {
+        return true; // an automatic verification finished while the command was queued
+      }
+      return (await this.verifyInWindow(this.blockedUrl ?? VERIFY_URL)) !== null;
+    }));
   }
 
   /**
@@ -385,18 +367,8 @@ export class HltvEngine {
     await this.closeContext();
   }
 
-  /**
-   * The headless session context, launched on demand. Outside the serial
-   * chain (scorebot/image fetches) it waits for a verification episode first:
-   * the episode owns the profile and ends with the headless session back. A
-   * chain task is already ordered against episodes by its place in the chain
-   * and must not wait for one here (the episode would be queued behind it).
-   */
-  private async ensureContext(waitForEpisode = true, announce = true): Promise<BrowserContext> {
+  private async ensureContext(headless = this.sessionHeadlessMode(), announce = true): Promise<BrowserContext> {
     this.assertNotDisposed();
-    while (waitForEpisode && this.waiting) {
-      await this.waiting;
-    }
     while (this.closing) {
       await this.closing;
     }
@@ -404,7 +376,7 @@ export class HltvEngine {
       return this.context;
     }
     if (!this.launching) {
-      this.launching = this.launchSession(announce).finally(() => {
+      this.launching = this.launchSession(headless, announce).finally(() => {
         this.launching = null;
       });
     }
@@ -412,8 +384,7 @@ export class HltvEngine {
   }
 
   /** Brings up the session on the engine's profile and makes it the current context. */
-  private async launchSession(announce = true): Promise<BrowserContext> {
-    const headless = this.sessionHeadlessMode();
+  private async launchSession(headless: boolean, announce: boolean): Promise<BrowserContext> {
     if (announce) {
       this.status('launching', `${headless ? 'headless' : 'windowed'} session on ${this.profileRoot()}`);
     }
@@ -434,21 +405,13 @@ export class HltvEngine {
     }
   }
 
-  /**
-   * Without a window until a human is needed. Headless cannot pass a
-   * challenge (F2, F4), and the pass a human earns in a window does not carry
-   * over to a headless relaunch on the same profile (measured 2026-11-30:
-   * verified profile → headless challenged at once; the clearance cookie the
-   * site issues expires the moment it is created). So the first block switches
-   * the session to a visible window, that window then stays the session, and
-   * every later launch of this extension session opens a window directly.
-   * hltv.headless=false starts with the window; no display means headless.
-   */
+  /** Native Windows and macOS do not use the Linux display variables. */
+  private hasDisplay(): boolean {
+    return process.platform !== 'linux' || Boolean(process.env.DISPLAY || process.env.WAYLAND_DISPLAY);
+  }
+
   private sessionHeadlessMode(): boolean {
-    if (!process.env.DISPLAY && !process.env.WAYLAND_DISPLAY) {
-      return true;
-    }
-    return !this.preferHeadful && vscode.workspace.getConfiguration('hltv').get<boolean>('headless', true);
+    return !this.hasDisplay() || vscode.workspace.getConfiguration('hltv').get<boolean>('headless', true);
   }
 
   /**
@@ -594,7 +557,7 @@ export class HltvEngine {
 
   /** The page every getHtml reuses. A persistent context opens with one blank page: that is it. */
   private async ensureNavPage(): Promise<Page> {
-    const context = await this.ensureContext(false);
+    const context = await this.ensureContext();
     if (this.navPage && !this.navPage.isClosed()) {
       return this.navPage;
     }
@@ -604,37 +567,31 @@ export class HltvEngine {
   }
 
   /**
-   * One page load on the navigation page. A challenge that is still there
-   * after the bounded wait is a block (F4/F11): the page a human must verify
-   * is exactly the one this load wants, so it is opened in the session window
-   * and the load waits for the human to clear it — then answers with the page
-   * the window shows. Nobody answers: the load fails and the session stays
-   * blocked for a growing backoff, during which later loads fail at once
-   * instead of loading challenge pages.
+   * Wait for the requested page or confirm a challenge. While blocked,
+   * queued and background loads leave the challenge in place for the user.
    */
   private async navigate(url: string, expandBrackets: boolean): Promise<string> {
-    if (this.unresolvedBlock && this.inCooldown()) {
-      // Known-blocked session (F11): another challenge page would help
-      // nobody. The escape hatch is the exception: settings changed since
-      // the launch are applied by a relaunch.
-      if (!(await this.applyManualClearance())) {
-        this.status('blocked', url);
-        throw new Error(CF_REQUIRED);
-      }
+    if (this.blockedUrl && !(await this.applyManualClearance())) {
+      this.status('blocked', url);
+      throw new Error(CF_REQUIRED);
     }
     await this.throttle();
     const page = await this.ensureNavPage();
     this.status('navigating', url);
-    await page.goto(url, { waitUntil: 'domcontentloaded', timeout: 60000 });
-    const html = await this.waitForRealSite(page, BLOCKED_WAIT_MS);
+    const response = await page.goto(url, { waitUntil: 'domcontentloaded', timeout: 60000 });
+    const html = await this.waitForRealSite(page, response);
     if (html === null) {
-      this.unresolvedBlock = true;
-      this.lastBlockedUrl = url;
+      this.blockedUrl = url;
       this.status('blocked', url);
       // The escape hatch may have been filled in while the page sat on the
       // challenge: a relaunch applies it, no human needed.
       if (await this.applyManualClearance()) {
         return this.navigate(url, expandBrackets);
+      }
+      const openAutomatically = !this.verificationStarted && this.hasDisplay();
+      this.promptVerification(openAutomatically);
+      if (!openAutomatically) {
+        throw new Error(CF_REQUIRED);
       }
       const verified = await this.verifyInWindow(url);
       if (verified === null) {
@@ -649,7 +606,6 @@ export class HltvEngine {
       await this.expandBrackets(current);
       return (await current.content()) || verified;
     }
-    this.unresolvedBlock = false;
     if (expandBrackets) {
       await this.expandBrackets(page);
     }
@@ -658,11 +614,13 @@ export class HltvEngine {
   }
 
   /**
-   * Polls until the page is unmistakably the site; null when waitMs runs
-   * out. Same 2 s polling as before, but bounded by time.
+   * Cloudflare marks its interstitials with cf-mitigated: challenge. The
+   * title also identifies challenges loaded by a client-side navigation.
+   * Missing site markup alone can be an error page or a site layout change.
    */
-  private async waitForRealSite(page: Page, waitMs: number): Promise<string | null> {
-    const deadline = engineTiming.now() + waitMs;
+  private async waitForRealSite(page: Page, response: Response | null): Promise<string | null> {
+    const deadline = engineTiming.now() + BLOCKED_WAIT_MS;
+    let challenged = response?.headers()['cf-mitigated'] === 'challenge';
     while (true) {
       const html = await page.content().catch(() => '');
       if (this.isRealSite(html)) {
@@ -671,8 +629,12 @@ export class HltvEngine {
       if (page.isClosed()) {
         throw new Error(`navigation page closed while waiting for ${page.url()}`);
       }
+      challenged ||= /<title>\s*Just a moment(?:\.{3}|…)?\s*<\/title>/i.test(html);
       if (engineTiming.now() >= deadline) {
-        return null;
+        if (challenged) {
+          return null;
+        }
+        throw new Error(t('engine.unexpectedPage'));
       }
       await page.waitForTimeout(2000).catch(() => engineTiming.sleep(2000));
     }
@@ -712,15 +674,8 @@ export class HltvEngine {
     }
   }
 
-  /** CF ships several interstitial variants; all of them block page fetches
-   *  via CSP, so only accept a page that unmistakably IS the site: real pages
-   *  carry the site nav (challenge pages never do). Note genuine pages also
-   *  contain CF beacon scripts (challenge-platform), so that string must NOT
-   *  be treated as an interstitial marker. */
+  /** A genuine page carries HLTV's match navigation link. */
   private isRealSite(html: string): boolean {
-    if (!html || html.includes('Just a moment') || html.includes('security verification')) {
-      return false;
-    }
     return html.includes('href="/matches"');
   }
 
@@ -730,6 +685,9 @@ export class HltvEngine {
    * failed park is not remembered — the next call retries.
    */
   private async ensureFetchPage(): Promise<Page> {
+    if (this.blockedUrl) {
+      throw new Error(CF_REQUIRED);
+    }
     if (this.fetchPage && !this.fetchPage.isClosed()) {
       return this.fetchPage;
     }
@@ -739,9 +697,7 @@ export class HltvEngine {
   /** Parks a page of the session context on the HLTV origin for in-page fetches (F10). */
   private async parkFetchPage(): Promise<Page> {
     const context = await this.ensureContext();
-    if (this.unresolvedBlock && this.inCooldown()) {
-      // Known-blocked session: parking would only load another challenge
-      // page (F11); the scorebot treats this like any other failed poll.
+    if (this.blockedUrl) {
       throw new Error(CF_REQUIRED);
     }
     // The context may already hold a parked page the engine lost track of:
@@ -808,10 +764,16 @@ export class HltvEngine {
    * pass), or null when nobody cleared it.
    */
   private verifyInWindow(url: string): Promise<string | null> {
-    const run = this.doVerifyInWindow(url).finally(() => {
-      this.lastWaitEnd = engineTiming.now();
-      this.waiting = null;
-    });
+    this.verificationStarted = true;
+    this.blockedUrl = url;
+    const run = this.doVerifyInWindow(url)
+      .catch((e: unknown) => {
+        this.status('error', String(e).split('\n')[0]);
+        return null;
+      })
+      .finally(() => {
+        this.waiting = null;
+      });
     this.waiting = run;
     return run;
   }
@@ -821,8 +783,7 @@ export class HltvEngine {
     if (HltvEngine.debug) {
       console.log(`[engine] waiting for a human verification: ${url}`);
     }
-    this.promptVerification();
-    this.preferHeadful = true;
+    await this.launching?.catch(() => undefined);
     if (this.context && !this.sessionHeadful) {
       await this.closeContext();
     }
@@ -835,21 +796,24 @@ export class HltvEngine {
       await page.goto(url, { waitUntil: 'domcontentloaded', timeout: 60000 }).catch(() => undefined);
     }
     const started = engineTiming.now();
-    const cleared = await this.waitForClearance(page, VERIFY_WAIT_MS);
+    const cleared = await this.waitForClearance(page);
     if (HltvEngine.debug) {
       console.log(`[engine] verification ${cleared ? 'cleared' : 'NOT cleared'} after ${engineTiming.now() - started} ms: ${url}`);
     }
     if (!cleared) {
-      this.unansweredWaits++;
       this.status('error', CF_REQUIRED);
       return null;
     }
-    this.unansweredWaits = 0;
-    this.unresolvedBlock = false;
     await this.presentWindow(page, false);
-    this.status('ready', url);
     await page.waitForTimeout(500).catch(() => undefined); // as after any other load
-    return (await page.content().catch(() => '')) || null;
+    const html = await page.content().catch(() => '');
+    if (!this.isRealSite(html)) {
+      this.status('error', CF_REQUIRED);
+      return null;
+    }
+    this.blockedUrl = null;
+    this.status('ready', url);
+    return html;
   }
 
   /**
@@ -888,51 +852,37 @@ export class HltvEngine {
    * Polls the verification page until it is the real site. Bounded, and it
    * ends as soon as the user closes the window.
    */
-  private async waitForClearance(page: Page, timeoutMs: number): Promise<boolean> {
-    const deadline = engineTiming.now() + timeoutMs;
-    let closed = false;
-    page.context().once('close', () => {
-      closed = true;
-    });
-    while (engineTiming.now() < deadline && !closed) {
-      try {
-        const html = await page.content();
-        if (this.isRealSite(html)) {
-          // Give the clearance a moment to settle before the window closes.
-          await page.waitForTimeout(800).catch(() => undefined);
-          return true;
-        }
-      } catch {
-        // page navigating between challenge and target — keep waiting
+  private async waitForClearance(page: Page): Promise<boolean> {
+    const deadline = engineTiming.now() + VERIFY_WAIT_MS;
+    while (engineTiming.now() < deadline && !page.isClosed()) {
+      if (this.isRealSite(await page.content().catch(() => ''))) {
+        return true;
       }
-      if (!closed) {
-        await page.waitForTimeout(1000).catch(() => engineTiming.sleep(1000));
-      }
+      await page.waitForTimeout(1000).catch(() => page.isClosed() ? undefined : engineTiming.sleep(1000));
     }
     return false;
   }
 
   /**
-   * The warning with the "Verify now" button: the button opens a verification
-   * at once when none is running. At most one per burst, since every load
-   * refused by a blocked session would otherwise raise its own.
+   * One notice can be visible at a time, including across successful passes.
    */
-  private promptVerification(): void {
-    const now = engineTiming.now();
-    if (now - this.promptedAt < PROMPT_DEDUPE_MS) {
+  private promptVerification(opened: boolean): void {
+    if (this.verificationNoticeOpen) {
       return;
     }
-    this.promptedAt = now;
-    void vscode.window.showWarningMessage(t('cf.verifyPrompt'), t('cf.verifyNow')).then((choice) => {
-      if (choice === t('cf.verifyNow')) {
-        void this.verifyInteractive();
-      }
-    });
-  }
-
-  private inCooldown(): boolean {
-    const backoff = this.unansweredWaits === 0 ? 0 : BLOCK_BACKOFF_MS[Math.min(this.unansweredWaits - 1, BLOCK_BACKOFF_MS.length - 1)];
-    return engineTiming.now() - this.lastWaitEnd < backoff;
+    this.verificationNoticeOpen = true;
+    const display = this.hasDisplay();
+    const verify = t('cf.verifyNow');
+    const message = display ? t(opened ? 'cf.verifyPrompt' : 'cf.verifyAgain') : t('cf.noDisplay');
+    void Promise.resolve(vscode.window.showWarningMessage(message, ...(display ? [verify] : [])))
+      .then((choice) => {
+        if (choice === verify && this.blockedUrl) {
+          void this.verifyInteractive();
+        }
+      }, () => undefined)
+      .finally(() => {
+        this.verificationNoticeOpen = false;
+      });
   }
 
   /**
@@ -947,7 +897,7 @@ export class HltvEngine {
       return false;
     }
     await this.closeContext();
-    this.unresolvedBlock = false;
+    this.blockedUrl = null;
     return true;
   }
 

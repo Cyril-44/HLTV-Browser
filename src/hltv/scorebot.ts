@@ -100,7 +100,7 @@ interface Connection {
  *   GET  /socket.io/?EIO=4&transport=polling&t=x      -> 0{"sid":...}
  *   POST /socket.io/?...&sid=<sid>  body "40"          -> 40{"sid":...}
  *   POST body 42["readyForScores","{\"token\":\"\",\"listIds\":[..]}"]
- *   POST body 42["readyForMatch","{\"token\":\"\",\"listId\":\"<id>\"}"]
+ *   POST body 42["readyForMatch","{\"token\":\"<match token>\",\"listId\":\"<id>\"}"]
  *   GET  long-poll -> engine.io packets (\x1e-separated); "2" means ping -> POST "3"
  */
 abstract class PollingSession {
@@ -109,7 +109,7 @@ abstract class PollingSession {
   /** serial write queue: engine.io never has two POSTs in flight on one sid */
   private posts: Promise<unknown> = Promise.resolve();
 
-  protected constructor(protected transport: ScorebotTransport) {}
+  protected constructor(protected transport: ScorebotTransport, private readonly origin = SCOREBOT_URL) {}
 
   protected isCurrent(c: Connection): boolean {
     return this.conn === c;
@@ -293,7 +293,7 @@ abstract class PollingSession {
   }
 
   private async handshake(c: Connection): Promise<{ sid: string; pingInterval?: number } | undefined> {
-    const body = await this.request(c, `${SCOREBOT_URL}/socket.io/?EIO=4&transport=polling&t=${Date.now()}`, undefined, 15000);
+    const body = await this.request(c, this.socketUrl(), undefined, 15000);
     if (!body.startsWith('0')) {
       throw new Error('scorebot handshake failed');
     }
@@ -310,7 +310,7 @@ abstract class PollingSession {
       if (!sid || !this.isCurrent(c) || c.sid !== sid) {
         throw new Error('scorebot not connected');
       }
-      await this.request(c, pollUrl(sid), { method: 'POST', body }, 15000);
+      await this.request(c, this.socketUrl(sid), { method: 'POST', body }, 15000);
     });
     this.posts = run.catch(() => undefined);
     return run;
@@ -321,7 +321,12 @@ abstract class PollingSession {
     if (!c.sid) {
       return Promise.reject(new Error('scorebot not connected'));
     }
-    return this.request(c, pollUrl(c.sid), undefined, Math.max(MIN_POLL_TIMEOUT_MS, c.pingInterval + POLL_TIMEOUT_MARGIN_MS));
+    return this.request(c, this.socketUrl(c.sid), undefined, Math.max(MIN_POLL_TIMEOUT_MS, c.pingInterval + POLL_TIMEOUT_MARGIN_MS));
+  }
+
+  private socketUrl(sid?: string): string {
+    const base = `${this.origin}/socket.io/?EIO=4&transport=polling&t=${Date.now()}`;
+    return sid ? `${base}&sid=${encodeURIComponent(sid)}` : base;
   }
 
   /**
@@ -500,6 +505,12 @@ export class ScorebotClient extends PollingSession {
   }
 }
 
+interface MatchSubscription {
+  id: number;
+  url?: string;
+  token?: string | null;
+}
+
 /**
  * Dedicated session per open match detail page: its own socket, subscribed to
  * exactly one match (readyForScores + readyForMatch). Log and player-state
@@ -510,11 +521,11 @@ export class ScorebotMatchSession extends PollingSession {
   private recentLog: LogItem[] = [];
 
   public constructor(
-    private matchId: number,
+    private match: MatchSubscription,
     private listener: ScorebotListener,
     transport: ScorebotTransport = defaultScorebotTransport,
   ) {
-    super(transport);
+    super(transport, matchScorebotOrigin(match.url));
     this.start();
   }
 
@@ -542,8 +553,8 @@ export class ScorebotMatchSession extends PollingSession {
   }
 
   protected async subscribe(c: Connection): Promise<void> {
-    await this.post(readyForScores([this.matchId]), c);
-    await this.post(readyForMatch(this.matchId), c);
+    await this.post(readyForScores([this.match.id]), c);
+    await this.post(eventPacket('readyForMatch', { token: this.match.token ?? '', listId: String(this.match.id) }), c);
     // the next log batch is the backlog replay of a fresh socket, not a live increment
     this.freshSession = true;
   }
@@ -551,7 +562,7 @@ export class ScorebotMatchSession extends PollingSession {
   protected onEvent(name: string, payload: unknown): void {
     if (name === 'score') {
       const frame = payload as ScoreFrame;
-      if (typeof frame?.listId === 'number' && frame.listId === this.matchId) {
+      if (typeof frame?.listId === 'number' && frame.listId === this.match.id) {
         this.deliver(() => this.listener.onScore?.(frame));
       }
       return;
@@ -568,12 +579,9 @@ export class ScorebotMatchSession extends PollingSession {
       this.deliver(() => this.listener.onLog?.(items, reset));
       return;
     }
-    // player-level live state (TERRORIST/CT arrays) — belongs to our match
-    if (payload && typeof payload === 'object') {
-      const p = payload as Record<string, unknown>;
-      if ('TERRORIST' in p || 'CT' in p || 'ctTeamName' in p) {
-        this.deliver(() => this.listener.onPlayerState?.(p));
-      }
+    const board = name === 'scoreboard' && typeof payload === 'string' ? safeJsonParse(payload) : payload;
+    if (board && typeof board === 'object' && ('TERRORIST' in board || 'CT' in board || 'ctTeamName' in board)) {
+      this.deliver(() => this.listener.onPlayerState?.(board));
     }
   }
 
@@ -607,16 +615,27 @@ function newConnection(): Connection {
   };
 }
 
-function pollUrl(sid: string): string {
-  return `${SCOREBOT_URL}/socket.io/?EIO=4&transport=polling&t=${Date.now()}&sid=${sid}`;
+function matchScorebotOrigin(url?: string): string {
+  if (url) {
+    try {
+      const endpoint = new URL(url, SCOREBOT_URL);
+      // Keep the page's match token on HLTV's HTTPS endpoints.
+      if (endpoint.protocol === 'https:' && endpoint.hostname.endsWith('.hltv.org')) {
+        return endpoint.origin;
+      }
+    } catch {
+      // Use the default endpoint when the match page's value is invalid.
+    }
+  }
+  return SCOREBOT_URL;
 }
 
 function readyForScores(listIds: number[]): string {
-  return `42["readyForScores","${escapeJson(JSON.stringify({ token: '', listIds }))}"]`;
+  return eventPacket('readyForScores', { token: '', listIds });
 }
 
-function readyForMatch(listId: number): string {
-  return `42["readyForMatch","${escapeJson(JSON.stringify({ token: '', listId: String(listId) }))}"]`;
+function eventPacket(name: string, payload: object): string {
+  return `42${JSON.stringify([name, JSON.stringify(payload)])}`;
 }
 
 function splitPackets(body: string): string[] {
@@ -641,10 +660,6 @@ function safeJsonParse(text: string): unknown {
   } catch {
     return undefined;
   }
-}
-
-function escapeJson(text: string): string {
-  return text.replace(/\\/g, '\\\\').replace(/"/g, '\\"');
 }
 
 export const scorebot = new ScorebotClient(defaultScorebotTransport);

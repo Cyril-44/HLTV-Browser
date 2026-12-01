@@ -63,12 +63,18 @@ export interface LogLine {
  * founding MatchStarted right after it). The page renders newest-on-top by
  * inserting each item at the top, so a newest-first array must be flipped or
  * the oldest events land on top and the box trim eats the recent rounds.
- * Direction is detected two ways: RoundEnd score totals descending, or
- * (matches still in warmup, no rounds yet) the tail being a founding
- * MatchStarted while the head is a play event.
+ * Kill event IDs increase through the recorded matches, even across maps.
+ * When too few kills carry IDs, use round totals or a founding MatchStarted.
  */
 export function normalizeReplay(items: LogItem[]): LogItem[] {
-  const keyOf = (it: LogItem): string => String(Object.keys(it)[0] ?? '');
+  const killIds = items
+    .filter((item) => /^kill$/i.test(keyOf(item)))
+    .map((item) => idOf(valueOf(item)?.eventId))
+    .filter((id): id is number => id !== null);
+  const lastKill = killIds.at(-1);
+  if (lastKill !== undefined && killIds[0] !== lastKill) {
+    return killIds[0] > lastKill ? [...items].reverse() : items;
+  }
   const roundEndTotal = (it: LogItem): number | null => {
     const v = Object.values(it)[0] as Record<string, unknown> | undefined;
     if (!v || typeof v !== 'object') {

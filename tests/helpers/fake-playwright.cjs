@@ -45,8 +45,9 @@ const state = {
   front: [],
   /** calls the session model must never make */
   forbidden: [],
-  /** answers whether a page load of `url` shows the real site; sees the page (its context's launch tells headless from headful) */
+  /** Returns custom HTML, or whether the page shows the standard site. */
   site: () => true,
+  headers: () => ({}),
   /** optional hook per launch, may throw to make that browser unusable */
   onLaunch: null,
   /** optional hook at the start of every goto(), may return a promise to hold the navigation */
@@ -94,6 +95,8 @@ class FakePage extends EventEmitter {
       throw new Error(CLOSED);
     }
     this._url = url;
+    const headers = state.headers(url, this);
+    return { headers: () => headers };
   }
 
   async reload() {
@@ -107,7 +110,8 @@ class FakePage extends EventEmitter {
     if (this._url === 'about:blank') {
       return '<html><head></head><body></body></html>';
     }
-    return state.site(this._url, this) ? REAL : CHALLENGE;
+    const site = state.site(this._url, this);
+    return typeof site === 'string' ? site : site ? REAL : CHALLENGE;
   }
 
   async content() {
@@ -285,6 +289,7 @@ function reset() {
     state[key] = [];
   }
   state.site = () => true;
+  state.headers = () => ({});
   state.onLaunch = null;
   state.onGoto = null;
   state.onWait = null;

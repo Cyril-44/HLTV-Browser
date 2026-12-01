@@ -434,6 +434,10 @@ test('normalizeReplay flips a newest-first backlog and leaves an oldest-first ba
   // warmup: no RoundEnd yet — the founding MatchStarted sits at the tail
   const warmup: LogItem[] = [kill(1, 'k', 'v'), { MatchStarted: { map: 'de_cache' } }];
   assert.deepEqual(normalizeReplay(warmup), [...warmup].reverse());
+  const shortHistory = [kill(3, 'k', 'v'), kill(2, 'k', 'v')];
+  const chronological = [...shortHistory].reverse();
+  assert.deepEqual(normalizeReplay(shortHistory), chronological);
+  assert.deepEqual(normalizeReplay(chronological), chronological);
 
   const stream = RECORDINGS[0].load();
   skipWithoutRecording(ctx, stream, RECORDINGS[0].file);

@@ -22,9 +22,9 @@ async function main(): Promise<void> {
     return;
   }
   const detail = await api.getMatchDetail(target.url);
-  const sbId = detail.scorebot?.id;
-  console.log('scorebot id:', sbId);
-  if (!sbId) {
+  const scoreboard = detail.scorebot;
+  console.log('scorebot id:', scoreboard?.id);
+  if (!scoreboard?.id) {
     await engine.dispose();
     return;
   }
@@ -62,7 +62,7 @@ async function main(): Promise<void> {
       }
     },
   };
-  const session = new ScorebotMatchSession(sbId, listener);
+  const session = new ScorebotMatchSession({ ...scoreboard, token: detail.scorebotToken }, listener);
   await new Promise((r) => setTimeout(r, 25000));
   session.close();
   await engine.dispose();

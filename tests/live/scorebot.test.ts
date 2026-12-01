@@ -301,7 +301,7 @@ test('7. close() during a pending long-poll resolves at once: no callback and no
   fixedClock(t);
   const server = new FakeScorebot();
   const a = recorder();
-  const session = new ScorebotMatchSession(777, a.listener, server.transport);
+  const session = new ScorebotMatchSession({ id: 777 }, a.listener, server.transport);
   try {
     await flush();
     const sid = server.latestSid!;
@@ -325,7 +325,7 @@ test('7. close() during a pending long-poll resolves at once: no callback and no
   // the same guarantee when close() lands in the middle of the handshake
   server.holdHandshakes = true;
   const b = recorder();
-  const second = new ScorebotMatchSession(778, b.listener, server.transport);
+  const second = new ScorebotMatchSession({ id: 778 }, b.listener, server.transport);
   try {
     await flush();
     const held = server.requests.length;
@@ -372,7 +372,7 @@ test('7c. close() during the backoff pause resolves without waiting for the paus
   const server = new FakeScorebot();
   server.handshakeStatus = 503; // the first handshake fails: the session sits in its backoff
   const a = recorder();
-  const session = new ScorebotMatchSession(777, a.listener, server.transport);
+  const session = new ScorebotMatchSession({ id: 777 }, a.listener, server.transport);
   await flush();
   assert.deepEqual(session.connectionStatus(), { state: 'reconnecting', updatedAt: null, retries: 1 });
   await session.close();
@@ -390,8 +390,8 @@ test('8. two sessions on different matches never see each other\'s frames or log
   const server = new FakeScorebot();
   const a = recorder();
   const b = recorder();
-  const sessionA = new ScorebotMatchSession(111, a.listener, server.transport);
-  const sessionB = new ScorebotMatchSession(222, b.listener, server.transport);
+  const sessionA = new ScorebotMatchSession({ id: 111 }, a.listener, server.transport);
+  const sessionB = new ScorebotMatchSession({ id: 222 }, b.listener, server.transport);
   try {
     await flush();
     // one socket each, subscribed to its own match only
@@ -424,16 +424,30 @@ test('9. after a dropped sid the handshake is redone and readyForScores + readyF
   const server = new FakeScorebot();
   const a = recorder();
   const statuses: LiveConnectionStatus[] = [];
-  const session = new ScorebotMatchSession(777, { ...a.listener, onStatus: (s) => statuses.push(s) }, server.transport);
+  const match = { id: 777, url: 'https://scorebot-alt.hltv.org', token: 'synthetic-match-token' };
+  const playerStates: unknown[] = [];
+  const session = new ScorebotMatchSession(match, {
+    ...a.listener,
+    onPlayerState: (state) => playerStates.push(state),
+    onStatus: (s) => statuses.push(s),
+  }, server.transport);
   try {
     await flush();
-    server.push(server.latestSid!, logPacket({ RoundStart: {} }));
+    const players = { CT: [{ nick: 'ct-player' }], TERRORIST: [{ nick: 't-player' }] };
+    server.push(
+      server.latestSid!,
+      logPacket({ RoundStart: {} }),
+      `42["scoreboard",${JSON.stringify(JSON.stringify(players))}]`,
+      '42["scoreboard","invalid-json"]',
+    );
     await flush();
+    assert.deepEqual(playerStates, [players], 'the scoreboard can arrive as JSON text');
     server.push(server.latestSid!, logPacket({ RoundEnd: {} }));
     await flush();
     assert.deepEqual(a.got, ['log n=1 reset=true', 'log n=1 reset=false'], 'backlog first, then a live increment');
 
     const sent = (): string[] => server.bodies();
+    const subscription = readyForMatch(match.id, match.token);
     for (const reconnect of [1, 2]) {
       const first = server.latestSid!;
       server.drop(first);
@@ -443,7 +457,7 @@ test('9. after a dropped sid the handshake is redone and readyForScores + readyF
       const before = sent().length;
       t.mock.timers.tick(2000);
       await flush();
-      assert.deepEqual(sent().slice(before), ['40', readyFor(777), readyForMatch(777)]);
+      assert.deepEqual(sent().slice(before), ['40', readyFor(match.id), subscription]);
       assert.equal(server.latestSid, `sid-${reconnect + 1}`);
       // a fresh socket only counts as live once its first poll answered
       server.push(server.latestSid!, logPacket({ Kill: { killerNick: 'synthetic' } }));
@@ -453,9 +467,10 @@ test('9. after a dropped sid the handshake is redone and readyForScores + readyF
       assert.equal(last(a.got), 'log n=1 reset=true');
     }
     assert.deepEqual(
-      [sent().filter((b) => b === '40').length, sent().filter((b) => b === readyFor(777)).length, sent().filter((b) => b === readyForMatch(777)).length],
+      [sent().filter((b) => b === '40').length, sent().filter((b) => b === readyFor(777)).length, sent().filter((b) => b === subscription).length],
       [3, 3, 3],
     );
+    assert.ok(server.requests.every((r) => new URL(r.url).origin === match.url), 'the handshake, subscriptions and polls use the match endpoint');
   } finally {
     await session.close();
   }
@@ -607,7 +622,7 @@ test('REPLAY: a ScorebotMatchSession walks the recorded extension session of mat
   const stamped: Array<number | null> = [];
   const statuses: LiveConnectionStatus[] = [];
   const session = new ScorebotMatchSession(
-    2400898,
+    { id: 2400898 },
     {
       onScore: (frame) => scores.push(frame),
       onLog: (items, reset) => logs.push({ items, reset }),
